@@ -91,14 +91,14 @@ static int send_all(int fd, const uint8_t *data, size_t len);
 #define LINKR_DEBUGGER_SIGROK_LINKR_STREAM_RECV_SLICE_MS 1U
 #define LINKR_DEBUGGER_SIGROK_LINKR_SEND_TIMEOUT_MS 2000U
 #define LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_SPACE_WAIT_MS 2000U
-#define LINKR_DEBUGGER_SIGROK_LINKR_TCP_STREAM_QDEPTH_LIMIT 10U
+#define LINKR_DEBUGGER_SIGROK_LINKR_TCP_CONTROL_POLL_FRAMES 10U
 #define LINKR_DEBUGGER_SIGROK_LINKR_PRIORITY K_PRIO_PREEMPT(8)
 
 BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_STREAM_QDEPTH_LIMIT == 32U,
 	"Sigrok protocol queue depth ceiling must stay aligned with HIL coverage");
-BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_TCP_STREAM_QDEPTH_LIMIT >
+BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT >
 	LINKR_DEBUGGER_SIGROK_LINKR_STREAM_HANDOFF_QDEPTH,
-	"TCP queue must retain capacity after a transport handoff");
+	"stream pool must retain capacity after a transport handoff");
 BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_CONTROL_MAX_REQUEST_BYTES ==
 	LINKR_DEBUGGER_SIGROK_LINKR_CONFIG_V2_BYTES,
 	"Sigrok control request buffer must fit CONFIG_V2_REQ payload capacity");
@@ -115,14 +115,6 @@ BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_CONTROL_MAX_RESPONSE_BYTES >=
 BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_CONTROL_MAX_RESPONSE_BYTES >=
 	LINKR_DEBUGGER_SIGROK_LINKR_ERROR_BYTES,
 	"Sigrok control response buffer must fit ERROR responses");
-
-struct sigrok_linkr_stream_queue_item {
-	void *fifo_reserved;
-	size_t len;
-	bool raw_burst_slot;
-	uint8_t raw_burst_slot_index;
-	uint8_t data[];
-};
 
 struct linkr_debugger_sigrok_linkr_runtime;
 static void sigrok_linkr_stream_mark_stop(
@@ -145,16 +137,10 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	size_t out_len);
 
 struct sigrok_linkr_raw_burst_queue_item {
-	void *fifo_reserved;
-	size_t len;
-	bool raw_burst_slot;
-	uint8_t raw_burst_slot_index;
+	struct sigrok_linkr_stream_queue_item frame;
 	uint8_t data[LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_MAX_FRAME_BYTES];
 };
 
-BUILD_ASSERT(offsetof(struct sigrok_linkr_raw_burst_queue_item, data) ==
-	offsetof(struct sigrok_linkr_stream_queue_item, data),
-	"Raw burst queue items must share the stream queue prefix");
 BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_SLOT_PAYLOAD_BYTES ==
 	LINKR_DEBUGGER_SIGROK_LINKR_MAX_DATA_BYTES / 2U,
 	"Raw burst WIDE11 payload must stay at 1024 uint16 samples");
@@ -241,7 +227,7 @@ static void sigrok_linkr_stream_free_item(
 			item->raw_burst_slot_index);
 		k_mutex_unlock(&runtime->raw_burst.lock);
 	} else {
-		k_free(item);
+		linkr_sigrok_tcp_slot_release(item);
 	}
 }
 
@@ -271,8 +257,8 @@ static int sigrok_linkr_raw_burst_begin(
 	}
 	for (uint32_t i = 0U; i < LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_SLOT_COUNT; i++) {
 		pool->slot_state[i] = SIGROK_LINKR_RAW_BURST_SLOT_FREE;
-		pool->slots[i].raw_burst_slot = true;
-		pool->slots[i].raw_burst_slot_index = (uint8_t)i;
+		pool->slots[i].frame.raw_burst_slot = true;
+		pool->slots[i].frame.raw_burst_slot_index = (uint8_t)i;
 		k_sem_give(&pool->space_sem);
 	}
 	pool->active = true;
@@ -357,7 +343,7 @@ static int sigrok_linkr_raw_burst_commit_event(
 	}
 	pool = &runtime->raw_burst;
 	item = lease.token;
-	slot_index = item->raw_burst_slot_index;
+	slot_index = item->frame.raw_burst_slot_index;
 	k_mutex_lock(&pool->lock, K_FOREVER);
 	if (!pool->active || pool->aborted || runtime->client_fd < 0 ||
 	    slot_index >= LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_SLOT_COUNT ||
@@ -381,9 +367,9 @@ static int sigrok_linkr_raw_burst_commit_event(
 		LINKR_DEBUGGER_SIGROK_LINKR_EVENT_BYTES);
 	(void)linkr_debugger_sigrok_linkr_encode_header(&header, item->data,
 		LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES);
-	item->len = LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_TERMINAL_FRAME_BYTES;
-	k_fifo_put(&runtime->stream_fifo, item);
+	item->frame.len = LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_TERMINAL_FRAME_BYTES;
 	atomic_inc(&runtime->stream_qdepth);
+	k_fifo_put(&runtime->stream_fifo, &item->frame);
 	return 0;
 }
 
@@ -418,7 +404,7 @@ static int sigrok_linkr_raw_burst_commit(
 	}
 	pool = &runtime->raw_burst;
 	item = commit->token;
-	slot_index = item->raw_burst_slot_index;
+	slot_index = item->frame.raw_burst_slot_index;
 	if (linkr_debugger_sigrok_linkr_raw_burst_should_emit_triggered_event(
 	    runtime->session.config.trigger_type, pool->triggered_committed)) {
 		ret = sigrok_linkr_raw_burst_commit_event(runtime,
@@ -477,10 +463,10 @@ static int sigrok_linkr_raw_burst_commit(
 		(uint16_t)(LINKR_DEBUGGER_SIGROK_LINKR_DATA_META_BYTES + payload_len));
 	(void)linkr_debugger_sigrok_linkr_encode_header(&header, item->data,
 		LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES);
-	item->len = LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
+	item->frame.len = LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
 		LINKR_DEBUGGER_SIGROK_LINKR_DATA_META_BYTES + payload_len;
-	k_fifo_put(&runtime->stream_fifo, item);
 	atomic_inc(&runtime->stream_qdepth);
+	k_fifo_put(&runtime->stream_fifo, &item->frame);
 	return 0;
 }
 
@@ -489,12 +475,12 @@ static void sigrok_linkr_raw_burst_abort_payload(void *token, void *user_data)
 	struct linkr_debugger_sigrok_linkr_runtime *runtime = user_data;
 	struct sigrok_linkr_raw_burst_queue_item *item = token;
 
-	if (runtime == NULL || item == NULL || !item->raw_burst_slot) {
+	if (runtime == NULL || item == NULL || !item->frame.raw_burst_slot) {
 		return;
 	}
 	k_mutex_lock(&runtime->raw_burst.lock, K_FOREVER);
 	sigrok_linkr_raw_burst_release_slot_locked(&runtime->raw_burst,
-		item->raw_burst_slot_index);
+		item->frame.raw_burst_slot_index);
 	k_mutex_unlock(&runtime->raw_burst.lock);
 }
 
@@ -557,9 +543,9 @@ static void sigrok_linkr_raw_burst_terminal(enum linkr_debugger_la_ring_poll_res
 		LINKR_DEBUGGER_SIGROK_LINKR_EVENT_BYTES);
 	(void)linkr_debugger_sigrok_linkr_encode_header(&header, item->data,
 		LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES);
-	item->len = LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_TERMINAL_FRAME_BYTES;
-	k_fifo_put(&runtime->stream_fifo, item);
+	item->frame.len = LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_TERMINAL_FRAME_BYTES;
 	atomic_inc(&runtime->stream_qdepth);
+	k_fifo_put(&runtime->stream_fifo, &item->frame);
 	runtime->session.sample_index = event.sample_index;
 	runtime->session.emitted_samples = pool->emitted_samples;
 	runtime->session.state = LINKR_DEBUGGER_SIGROK_LINKR_SESSION_CONFIGURED;
@@ -595,16 +581,6 @@ static bool sigrok_linkr_stream_sink_shape_matches(
 		bytes_per_sample;
 }
 
-static bool sigrok_linkr_stream_sink_final_chunk(
-	const struct linkr_debugger_sigrok_linkr_session *session,
-	uint32_t sample_count)
-{
-	uint32_t target_samples = linkr_debugger_sigrok_linkr_bounded_sample_target(session);
-
-	return target_samples > 0U && session->emitted_samples < target_samples &&
-		sample_count >= target_samples - session->emitted_samples;
-}
-
 static int sigrok_linkr_stream_sink_lease(uint32_t sample_count,
 	uint8_t bytes_per_sample, void *user_data,
 	struct linkr_debugger_la_stream_sink_lease *lease)
@@ -614,9 +590,7 @@ static int sigrok_linkr_stream_sink_lease(uint32_t sample_count,
 	struct sigrok_linkr_stream_queue_item *item;
 	enum linkr_debugger_la_stream_payload_format format;
 	uint16_t send_count;
-	bool final_chunk;
 	size_t payload_len;
-	size_t frame_len;
 
 	if (runtime == NULL || lease == NULL || sample_count == 0U ||
 	    sample_count > UINT16_MAX || bytes_per_sample == 0U) {
@@ -649,32 +623,18 @@ static int sigrok_linkr_stream_sink_lease(uint32_t sample_count,
 	if (send_count == 0U || send_count != sample_count) {
 		return -EINVAL;
 	}
-	final_chunk = sigrok_linkr_stream_sink_final_chunk(session, sample_count);
-	if (!linkr_debugger_sigrok_linkr_stream_queue_has_capacity(
-	    (uint32_t)atomic_get(&runtime->stream_qdepth),
-	    LINKR_DEBUGGER_SIGROK_LINKR_TCP_STREAM_QDEPTH_LIMIT, final_chunk)) {
-		atomic_inc(&runtime->stream_dropped);
-		return -ENOSPC;
-	}
-
 	format = linkr_debugger_sigrok_linkr_stream_payload_format(
 		session->config.channel_mask);
 	payload_len = linkr_debugger_logic_analyzer_stream_payload_len(format,
 		sample_count, bytes_per_sample);
-	frame_len = LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
-		LINKR_DEBUGGER_SIGROK_LINKR_DATA_META_BYTES + payload_len;
 	if (payload_len == 0U || payload_len > LINKR_DEBUGGER_SIGROK_LINKR_MAX_DATA_BYTES) {
 		return -EINVAL;
 	}
-	item = k_malloc(sizeof(*item) + frame_len);
+	item = linkr_sigrok_tcp_slot_acquire(false);
 	if (item == NULL) {
-		atomic_inc(&runtime->stream_dropped);
-		return -ENOMEM;
+		return -ENOSPC;
 	}
-	item->len = 0U;
-	item->raw_burst_slot = false;
-	item->raw_burst_slot_index = 0U;
-	lease->payload = item->data + LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
+	lease->payload = linkr_sigrok_tcp_slot_data(item) + LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
 		LINKR_DEBUGGER_SIGROK_LINKR_DATA_META_BYTES;
 	lease->capacity = payload_len;
 	lease->token = item;
@@ -692,6 +652,7 @@ static int sigrok_linkr_stream_sink_commit(
 	uint32_t qdepth;
 	size_t frame_capacity;
 	size_t frame_len;
+	uint8_t *data;
 
 	if (runtime == NULL || commit == NULL || commit->token == NULL ||
 	    commit->sample_count == 0U || commit->sample_count > UINT16_MAX ||
@@ -715,18 +676,20 @@ static int sigrok_linkr_stream_sink_commit(
 	    commit->payload_len > LINKR_DEBUGGER_SIGROK_LINKR_MAX_DATA_BYTES) {
 		return -EINVAL;
 	}
+	data = linkr_sigrok_tcp_slot_data(item);
 	frame_len = linkr_debugger_sigrok_linkr_encode_stream_data_frame(format,
 		session->sample_index, (uint16_t)commit->sample_count, channel_mask,
-		item->data + LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
+		data + LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
 		LINKR_DEBUGGER_SIGROK_LINKR_DATA_META_BYTES, commit->payload_len, true,
-		item->data, frame_capacity);
+		data, frame_capacity);
 	if (frame_len == 0U) {
 		return -EINVAL;
 	}
 
 	item->len = frame_len;
-	k_fifo_put(&runtime->stream_fifo, item);
+	linkr_sigrok_tcp_slot_commit(item);
 	atomic_inc(&runtime->stream_qdepth);
+	k_fifo_put(&runtime->stream_fifo, item);
 	session->emitted_samples += commit->sample_count;
 	session->sample_index = linkr_debugger_sigrok_linkr_advance_sample_index(
 		session->sample_index, commit->sample_count);
@@ -738,7 +701,7 @@ static void sigrok_linkr_stream_sink_abort(void *token, void *user_data)
 {
 	ARG_UNUSED(user_data);
 
-	k_free(token);
+	linkr_sigrok_tcp_slot_release(token);
 }
 
 static void sigrok_linkr_stream_sink_terminal(
@@ -833,41 +796,25 @@ static int sigrok_linkr_stream_enqueue_event(
 		.type_detail = (uint8_t)event_type,
 		.sample_index = sample_index,
 	};
-	size_t frame_len = LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
-		LINKR_DEBUGGER_SIGROK_LINKR_EVENT_BYTES;
+	uint8_t *data;
 	size_t event_len;
 
-	if (atomic_get(&runtime->stream_qdepth) >=
-	    LINKR_DEBUGGER_SIGROK_LINKR_STREAM_QDEPTH_LIMIT) {
-		struct sigrok_linkr_stream_queue_item *old = k_fifo_get(
-			&runtime->stream_fifo, K_NO_WAIT);
-
-		atomic_inc(&runtime->stream_dropped);
-		if (old == NULL) {
-			return -ENOSPC;
-		}
-		atomic_dec(&runtime->stream_qdepth);
-		k_free(old);
-	}
-
-	item = k_malloc(sizeof(*item) + frame_len);
+	item = linkr_sigrok_tcp_slot_acquire(event_type != LINKR_DEBUGGER_SIGROK_LINKR_EVENT_TRIGGERED);
 	if (item == NULL) {
-		atomic_inc(&runtime->stream_dropped);
-		return -ENOMEM;
+		return -ENOSPC;
 	}
-
+	data = linkr_sigrok_tcp_slot_data(item);
 	event_len = linkr_debugger_sigrok_linkr_encode_event(&event,
-		item->data + LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES,
+		data + LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES,
 		LINKR_DEBUGGER_SIGROK_LINKR_EVENT_BYTES);
 	linkr_debugger_sigrok_linkr_init_response_header(&header,
 		LINKR_DEBUGGER_SIGROK_LINKR_FRAME_EVENT, 0U, (uint16_t)event_len);
-	(void)linkr_debugger_sigrok_linkr_encode_header(&header, item->data,
+	(void)linkr_debugger_sigrok_linkr_encode_header(&header, data,
 		LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES);
 	item->len = LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES + event_len;
-	item->raw_burst_slot = false;
-	item->raw_burst_slot_index = 0U;
-	k_fifo_put(&runtime->stream_fifo, item);
+	linkr_sigrok_tcp_slot_commit(item);
 	atomic_inc(&runtime->stream_qdepth);
+	k_fifo_put(&runtime->stream_fifo, item);
 	return 0;
 }
 
@@ -907,16 +854,31 @@ static int sigrok_linkr_stream_drain(
 	struct linkr_debugger_sigrok_linkr_runtime *runtime)
 {
 	struct sigrok_linkr_stream_queue_item *item;
+	unsigned int sent = 0U;
 	int ret = 0;
 
 	while ((item = k_fifo_get(&runtime->stream_fifo, K_NO_WAIT)) != NULL) {
 		atomic_dec(&runtime->stream_qdepth);
-		ret = send_all(runtime->client_fd, item->data, item->len);
+		const uint8_t *data = item->raw_burst_slot ?
+			((struct sigrok_linkr_raw_burst_queue_item *)item)->data :
+			linkr_sigrok_tcp_slot_data(item);
+		ret = send_all(runtime->client_fd, data, item->len);
 		sigrok_linkr_stream_free_item(runtime, item);
 		if (ret < 0) {
 			atomic_inc(&runtime->stream_dropped);
 			sigrok_linkr_raw_burst_abort(runtime);
 			break;
+		}
+		/* A continuously refilled FIFO must not starve STOP. Probe for
+		 * control traffic without delaying the next data batch.
+		 */
+		if (++sent == LINKR_DEBUGGER_SIGROK_LINKR_TCP_CONTROL_POLL_FRAMES) {
+			struct pollfd pfd = { .fd = runtime->client_fd, .events = POLLIN };
+
+			if (zsock_poll(&pfd, 1, 0) > 0) {
+				break;
+			}
+			sent = 0U;
 		}
 	}
 
@@ -1033,23 +995,6 @@ bool linkr_debugger_sigrok_linkr_stream_queue_has_capacity(uint32_t qdepth,
 	uint32_t needed = needs_terminal_event ? 2U : 1U;
 
 	return needed <= qdepth_limit && qdepth <= qdepth_limit - needed;
-}
-
-bool linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(uint32_t data_slots_used,
-	bool needs_terminal_event)
-{
-	uint32_t reserved = needs_terminal_event ? 1U : 0U;
-
-	if (reserved >= LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT) {
-		return false;
-	}
-
-	return data_slots_used < LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT - reserved;
-}
-
-bool linkr_debugger_sigrok_linkr_ws_pool_terminal_has_capacity(bool terminal_slot_used)
-{
-	return !terminal_slot_used;
 }
 
 bool linkr_debugger_sigrok_linkr_ws_slot_transition_valid(

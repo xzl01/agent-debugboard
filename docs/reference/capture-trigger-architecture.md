@@ -509,9 +509,9 @@ rejection (INVALID_CONFIG, error code 7). The matrix-eligibility rule uses the
 | Packed ring (SINGLE/FAST8) | 32768 bytes | One 32768B packed wrap ring; usable SINGLE 260096 / FAST8 30720 samples |
 | Packed ring (WIDE11) | 32768 bytes | Lane A 16384B + lane B 8192B; common capacity 16384 samples; safety 2048; usable 14336 samples; min lane sequence; PIO RXSTALL or overwrite stops |
 | Stream scratch | 2048 bytes | Shared synchronous compression output |
-| Normal Sigrok WS payload storage | 16480 bytes | Four 4,113-byte frame slots at 4-byte-aligned strides plus one 15-byte terminal slot; payload only, overlaid during burst |
-| Normal Sigrok WS resident metadata | 144 bytes | Pool lock, gate and five queue/lease nodes remain outside the arena; no additional payload copy or heap allocation |
-| TCP dynamic queue | 10 DATA frames max | Terminal-reserved cap prevents the 49,156-byte heap from reaching the measured connection-stalling exhaustion point |
+| Normal Sigrok WS/TCP payload storage | 57640 bytes | Fourteen full frames or up to 31 short frames at 4-byte-aligned strides plus one 15-byte terminal slot; payload only, overlaid during burst |
+| Normal Sigrok WS/TCP resident metadata | 1028 bytes | Pool lock, gate and 32 queue/lease nodes remain outside the arena; no additional payload copy or heap allocation |
+| TCP normal FIFO | Shared slots above | No per-frame heap allocation; holds the slot through send or cancellation, checks for STOP every 10 frames |
 | DMA config | 64 bytes | Runtime |
 | WIDE11 deep burst slice | 144184 bytes | Dual-SM packed burst slice; overlays the 144184 B total backing allocation (sized to max(normal, burst)=144184 B); quiesces LA/Sigrok pool during lease; GP29 excluded from LA (ADC3 voltage monitor; ADC3-owned and input-only) |
 

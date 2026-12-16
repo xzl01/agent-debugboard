@@ -32,8 +32,11 @@
 #define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_OFFSET \
 	(LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_OFFSET + \
 	 LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_BYTES)
-/* Payload storage only; WS locks, queue nodes and lease metadata stay resident. */
-#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 16480U
+/* Shared by WS and raw TCP: 14 full frames or up to 31 short frames,
+ * plus one dedicated terminal frame.
+ * Queue nodes and the allocation gate stay resident outside the DMA overlay.
+ */
+#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 57640U
 #define LINKR_DEBUGGER_CAPTURE_ARENA_NORMAL_BYTES \
 	(LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_OFFSET + \
 	 LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES)

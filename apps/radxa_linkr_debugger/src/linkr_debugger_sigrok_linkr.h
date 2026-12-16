@@ -44,7 +44,8 @@
 #define LINKR_DEBUGGER_SIGROK_LINKR_STREAM_WAKE_QDEPTH 8U
 #define LINKR_DEBUGGER_SIGROK_LINKR_STREAM_HANDOFF_QDEPTH 2U
 #define LINKR_DEBUGGER_SIGROK_LINKR_STREAM_WAKE_TIMEOUT_MS 8U
-#define LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT 4U
+/* Full-size frame equivalents, not the number of live descriptors. */
+#define LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT 14U
 #define LINKR_DEBUGGER_SIGROK_LINKR_WS_TERMINAL_SLOT_COUNT 1U
 #define LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_PAYLOAD_BYTES \
 	LINKR_DEBUGGER_SIGROK_LINKR_MAX_DATA_BYTES
@@ -212,6 +213,21 @@ enum linkr_debugger_sigrok_linkr_ws_slot_state {
 	LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_QUEUED,
 	LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_POPPED,
 };
+
+/* First member of both TCP burst and shared normal stream nodes. k_fifo
+ * owns the first word only while queued. The frame stays pinned through send.
+ */
+struct sigrok_linkr_stream_queue_item {
+	void *fifo_reserved;
+	uint16_t len;
+	bool raw_burst_slot;
+	uint8_t raw_burst_slot_index;
+};
+
+struct sigrok_linkr_stream_queue_item *linkr_sigrok_tcp_slot_acquire(bool terminal);
+uint8_t *linkr_sigrok_tcp_slot_data(struct sigrok_linkr_stream_queue_item *item);
+void linkr_sigrok_tcp_slot_commit(struct sigrok_linkr_stream_queue_item *item);
+void linkr_sigrok_tcp_slot_release(struct sigrok_linkr_stream_queue_item *item);
 
 struct linkr_debugger_sigrok_linkr_header {
 	uint8_t magic;
@@ -492,9 +508,6 @@ size_t linkr_debugger_sigrok_linkr_packed_data_len(uint16_t channel_mask,
 	uint16_t sample_count);
 bool linkr_debugger_sigrok_linkr_stream_queue_has_capacity(uint32_t qdepth,
 	uint32_t qdepth_limit, bool needs_terminal_event);
-bool linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(uint32_t data_slots_used,
-	bool needs_terminal_event);
-bool linkr_debugger_sigrok_linkr_ws_pool_terminal_has_capacity(bool terminal_slot_used);
 bool linkr_debugger_sigrok_linkr_ws_slot_transition_valid(
 	enum linkr_debugger_sigrok_linkr_ws_slot_state from,
 	enum linkr_debugger_sigrok_linkr_ws_slot_state to);

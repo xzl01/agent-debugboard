@@ -3135,19 +3135,12 @@ static void test_stream_queue_capacity_reserves_terminal_slot(void)
 	assert(!linkr_debugger_sigrok_linkr_stream_queue_has_capacity(0U, 1U, true));
 }
 
-static void test_ws_fixed_pool_capacity_has_4_data_plus_terminal_reserve(void)
+static void test_ws_pool_full_frame_budget(void)
 {
-	assert(LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT == 4U);
+	assert(LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT == 14U);
 	assert(LINKR_DEBUGGER_SIGROK_LINKR_WS_TERMINAL_SLOT_COUNT == 1U);
 	assert(LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_PAYLOAD_BYTES == 4096U);
 	assert(LINKR_DEBUGGER_SIGROK_LINKR_WS_MAX_FRAME_BYTES == 4113U);
-	assert(linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(0U, false));
-	assert(linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(3U, false));
-	assert(!linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(4U, false));
-	assert(linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(2U, true));
-	assert(!linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(3U, true));
-	assert(linkr_debugger_sigrok_linkr_ws_pool_terminal_has_capacity(false));
-	assert(!linkr_debugger_sigrok_linkr_ws_pool_terminal_has_capacity(true));
 }
 
 static void test_raw_burst_queue_capacity_and_backpressure_wake_model(void)
@@ -3510,9 +3503,9 @@ static void test_ws_slot_commit_gate_requires_popped_matching_owner_generation(v
 		LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_POPPED, 10U, 20U, 10U, 21U));
 }
 
-static void test_stream_queue_byte_capacity_enforces_36kib_boundary(void)
+static void test_stream_queue_byte_capacity_enforces_arena_boundary(void)
 {
-	const size_t cap = 36U * 1024U;
+	const size_t cap = LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES;
 
 	assert(linkr_debugger_sigrok_linkr_stream_queue_bytes_has_capacity(0U, cap,
 		cap, false, 0U));
@@ -3530,7 +3523,7 @@ static void test_stream_queue_byte_capacity_enforces_36kib_boundary(void)
 
 static void test_stream_queue_byte_capacity_reserves_terminal_event(void)
 {
-	const size_t cap = 36U * 1024U;
+	const size_t cap = LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES;
 	const size_t terminal = 48U;
 
 	assert(linkr_debugger_sigrok_linkr_stream_queue_bytes_has_capacity(cap - 128U,
@@ -3811,7 +3804,7 @@ int main(void)
 	test_packed_sender_4096_fast8_frame_capacity_boundary();
 	test_packed_sender_sparse_fast8_1696_tail_frame_encodes();
 	test_stream_queue_capacity_reserves_terminal_slot();
-	test_ws_fixed_pool_capacity_has_4_data_plus_terminal_reserve();
+	test_ws_pool_full_frame_budget();
 	test_raw_burst_queue_capacity_and_backpressure_wake_model();
 	test_raw_burst_exact_98_frame_accounting();
 	test_ws_burst_reused_slots_deliver_2048_tail_before_stopped_model();
@@ -3824,7 +3817,7 @@ int main(void)
 	test_raw_burst_triggered_exact_order_and_one_shot_model();
 	test_ws_slot_state_contract_returns_slots_exactly_once();
 	test_ws_slot_commit_gate_requires_popped_matching_owner_generation();
-	test_stream_queue_byte_capacity_enforces_36kib_boundary();
+	test_stream_queue_byte_capacity_enforces_arena_boundary();
 	test_stream_queue_byte_capacity_reserves_terminal_event();
 	test_stream_wake_policy_defers_below_depth_and_arms_timeout();
 	test_stream_wake_policy_wakes_at_depth8_and_urgent();

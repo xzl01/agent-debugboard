@@ -716,7 +716,7 @@ LOG_MODULE_REGISTER(linkr_debugger_ws, LOG_LEVEL_INF);
 #define LINKR_DEBUGGER_WS_SIGROK_DRAIN_BATCH 16
 #define LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_FRAMES 16U
 #define LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_BYTES LINKR_DEBUGGER_WS_SEND_BUFFER_SIZE
-#define LINKR_DEBUGGER_WS_SIGROK_QBYTES_LIMIT (36U * 1024U)
+#define LINKR_DEBUGGER_WS_SIGROK_QBYTES_LIMIT LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES
 #define LINKR_DEBUGGER_WS_SIGROK_SEND_TIMEOUT_MS 1000
 #define LINKR_DEBUGGER_WS_SIGROK_SEND_RATE_CAP 600
 #define LINKR_DEBUGGER_WS_SIGROK_SEND_SLOW_US 5000U
@@ -756,14 +756,15 @@ BUILD_ASSERT(LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_BYTES == LINKR_DEBUGGER_WS_SE
 	"Sigrok WS coalesce byte cap must use the already allocated client tx buffer");
 BUILD_ASSERT(LINKR_DEBUGGER_WS_ADC_FRAME_BUFFER_SIZE == LINKR_DEBUGGER_WS_SEND_BUFFER_SIZE,
 	"ADC frame budget must match the existing client tx buffer");
-BUILD_ASSERT(LINKR_DEBUGGER_WS_SIGROK_QBYTES_LIMIT == (36U * 1024U),
-	"Sigrok WS allocated queue byte cap must stay bounded for the 65 KiB heap");
+BUILD_ASSERT(LINKR_DEBUGGER_CAPTURE_ARENA_NORMAL_BYTES <=
+	LINKR_DEBUGGER_CAPTURE_ARENA_BURST_SOURCE_CANARY_OFFSET,
+	"normal payloads must not overwrite the burst guard");
 BUILD_ASSERT(LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_BYTES <= LINKR_DEBUGGER_WS_SEND_BUFFER_SIZE,
 	"Sigrok WS coalesce cap must fit in the client tx buffer");
-BUILD_ASSERT(LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_COUNT == 4U,
-	"Stage A WS Sigrok pool must have exactly four DATA slots");
+BUILD_ASSERT(LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_COUNT + 1U <=
+	LINKR_DEBUGGER_WS_SIGROK_QDEPTH_LIMIT, "reserve one terminal event");
 BUILD_ASSERT(LINKR_DEBUGGER_SIGROK_LINKR_WS_TERMINAL_SLOT_COUNT == 1U,
-	"Stage A WS Sigrok pool must have exactly one terminal slot");
+	"Shared Sigrok pool must have exactly one terminal slot");
 BUILD_ASSERT(LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_BYTES ==
 	(LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES +
 	 LINKR_DEBUGGER_SIGROK_LINKR_DATA_META_BYTES + 4096U),
@@ -3403,8 +3404,8 @@ static void sigrok_ws_release_capture_if_held(struct linkr_debugger_ws_client *c
 #ifndef LINKR_DEBUGGER_WS_SAMPLER_POLICY_HOST_TEST
 
 struct sigrok_ws_stream_queue_item {
-	void *fifo_reserved;
-	enum linkr_debugger_sigrok_linkr_ws_slot_state state;
+	struct sigrok_linkr_stream_queue_item frame;
+	uint8_t state;
 	uint8_t kind;
 	bool burst_slot;
 	bool burst_inflight;
@@ -3412,11 +3413,11 @@ struct sigrok_ws_stream_queue_item {
 	uint32_t owner_generation;
 	uint8_t *data;
 	size_t capacity;
-	size_t len;
 };
 
 struct sigrok_ws_stream_data_slot {
 	struct sigrok_ws_stream_queue_item item;
+	struct sigrok_ws_stream_data_slot *next;
 };
 
 struct sigrok_ws_stream_terminal_slot {
@@ -3424,15 +3425,15 @@ struct sigrok_ws_stream_terminal_slot {
 };
 
 struct sigrok_ws_stream_payload_storage {
-	struct {
-		uint8_t bytes[LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_BYTES] __aligned(4);
-	} data[LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_COUNT];
+	uint8_t data[LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_COUNT *
+		((LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_BYTES + 3U) & ~3U)] __aligned(4);
 	uint8_t terminal[LINKR_DEBUGGER_WS_SIGROK_TERMINAL_SLOT_BYTES] __aligned(4);
 };
 
 struct sigrok_ws_stream_slot_pool {
 	struct k_spinlock lock;
-	struct sigrok_ws_stream_data_slot data[LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_COUNT];
+	struct sigrok_ws_stream_data_slot data[LINKR_DEBUGGER_SIGROK_LINKR_STREAM_QDEPTH_LIMIT - 1U];
+	struct sigrok_ws_stream_data_slot *head;
 	struct sigrok_ws_stream_terminal_slot terminal;
 	bool initialized;
 	bool gate_closed;
@@ -3456,11 +3457,14 @@ struct sigrok_ws_burst_slot_pool {
 
 static struct sigrok_ws_burst_slot_pool sigrok_ws_burst_pool;
 /* Never overlay the lock or a queue/lease node with DMA payload. */
+#ifdef LINKR_DEBUGGER_WS_POOL_HOST_TEST
 static struct sigrok_ws_stream_slot_pool sigrok_ws_stream_pool;
-
-#ifndef LINKR_DEBUGGER_WS_POOL_HOST_TEST
-BUILD_ASSERT(sizeof(struct sigrok_ws_stream_slot_pool) == 144U,
-	"normal WS resident ARM metadata must occupy exactly 144 bytes");
+#else
+/* Use alignment slack before the DMA arena. NOLOAD requires explicit init. */
+static struct sigrok_ws_stream_slot_pool sigrok_ws_stream_pool
+	Z_GENERIC_SECTION(.bss.pre_capture.sigrok_pool);
+BUILD_ASSERT(sizeof(struct sigrok_ws_stream_slot_pool) == 1028U,
+	"shared Sigrok pool metadata budget");
 #endif
 
 #define sigrok_ws_stream_storage \
@@ -3481,7 +3485,7 @@ BUILD_ASSERT((sizeof(struct sigrok_ws_stream_queue_item) +
 static size_t sigrok_ws_stream_item_alloc_bytes(
 	const struct sigrok_ws_stream_queue_item *item)
 {
-	return item == NULL ? 0U : item->len;
+	return item == NULL ? 0U : item->frame.len;
 }
 
 static size_t sigrok_ws_stream_event_item_bytes(void)
@@ -3510,11 +3514,11 @@ static size_t sigrok_ws_stream_encode_item(
 	size_t out_len)
 {
 	if (item == NULL || out == NULL || item->kind != SIGROK_WS_STREAM_ITEM_PREFRAMED ||
-	    item->len == 0U || item->len > out_len) {
+	    item->frame.len == 0U || item->frame.len > out_len) {
 		return 0U;
 	}
-	memcpy(out, item->data, item->len);
-	return item->len;
+	memcpy(out, item->data, item->frame.len);
+	return item->frame.len;
 }
 
 static void sigrok_ws_stream_pool_init_locked(void)
@@ -3523,17 +3527,8 @@ static void sigrok_ws_stream_pool_init_locked(void)
 		return;
 	}
 
-	for (size_t i = 0U; i < ARRAY_SIZE(sigrok_ws_stream_pool.data); i++) {
-		struct sigrok_ws_stream_queue_item *item = &sigrok_ws_stream_pool.data[i].item;
-
-		memset(item, 0, sizeof(*item));
-		item->state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE;
-		item->kind = SIGROK_WS_STREAM_ITEM_FREE;
-		item->burst_slot = false;
-		item->data = sigrok_ws_stream_storage.data[i].bytes;
-		item->capacity = sizeof(sigrok_ws_stream_storage.data[i].bytes);
-	}
-
+	memset(sigrok_ws_stream_pool.data, 0, sizeof(sigrok_ws_stream_pool.data));
+	sigrok_ws_stream_pool.head = NULL;
 	memset(&sigrok_ws_stream_pool.terminal.item, 0,
 		sizeof(sigrok_ws_stream_pool.terminal.item));
 	sigrok_ws_stream_pool.terminal.item.state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE;
@@ -3547,14 +3542,8 @@ static void sigrok_ws_stream_pool_init_locked(void)
 static bool sigrok_ws_stream_pool_all_free_locked(void)
 {
 	sigrok_ws_stream_pool_init_locked();
-	for (size_t i = 0U; i < ARRAY_SIZE(sigrok_ws_stream_pool.data); i++) {
-		if (sigrok_ws_stream_pool.data[i].item.state !=
-		    LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE) {
-			return false;
-		}
-	}
-
-	return sigrok_ws_stream_pool.terminal.item.state ==
+	return sigrok_ws_stream_pool.head == NULL &&
+		sigrok_ws_stream_pool.terminal.item.state ==
 		LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE;
 }
 
@@ -3585,36 +3574,29 @@ static void sigrok_ws_stream_pool_reinitialize_after_arena_resume(void)
 	k_spin_unlock(&sigrok_ws_stream_pool.lock, key);
 }
 
-static uint32_t sigrok_ws_stream_pool_data_slots_used_locked(uint32_t session_id,
-	uint32_t generation)
-{
-	uint32_t used = 0U;
-
-	for (size_t i = 0U; i < ARRAY_SIZE(sigrok_ws_stream_pool.data); i++) {
-		const struct sigrok_ws_stream_queue_item *item = &sigrok_ws_stream_pool.data[i].item;
-
-		if (item->state != LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE &&
-		    item->owner_session_id == session_id && item->owner_generation == generation) {
-			used++;
-		}
-	}
-
-	return used;
-}
-
 static void sigrok_ws_stream_slot_release_locked(struct sigrok_ws_stream_queue_item *item)
 {
 	if (item == NULL || item->state == LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE) {
 		return;
 	}
 
-	item->fifo_reserved = NULL;
+	if (item != &sigrok_ws_stream_pool.terminal.item) {
+		struct sigrok_ws_stream_data_slot **link = &sigrok_ws_stream_pool.head;
+
+		while (*link != NULL && &(*link)->item != item) {
+			link = &(*link)->next;
+		}
+		if (*link != NULL) {
+			*link = (*link)->next;
+		}
+	}
+	item->frame.fifo_reserved = NULL;
 	item->state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE;
 	item->kind = SIGROK_WS_STREAM_ITEM_FREE;
 	item->burst_slot = false;
 	item->owner_session_id = 0U;
 	item->owner_generation = 0U;
-	item->len = 0U;
+	item->frame.len = 0U;
 }
 
 static void sigrok_ws_burst_slot_release(struct sigrok_ws_stream_queue_item *item);
@@ -3818,14 +3800,14 @@ static struct sigrok_ws_stream_queue_item *sigrok_ws_burst_slot_acquire(
 		}
 	}
 	if (acquired != NULL) {
-		acquired->fifo_reserved = NULL;
+		acquired->frame.fifo_reserved = NULL;
 		acquired->state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_POPPED;
 		acquired->owner_session_id = client->session_id;
 		acquired->owner_generation = client->sigrok_stream_generation;
 		acquired->kind = SIGROK_WS_STREAM_ITEM_FREE;
 		acquired->burst_slot = true;
 		acquired->burst_inflight = false;
-		acquired->len = 0U;
+		acquired->frame.len = 0U;
 		sigrok_ws_burst_pool.open_leases++;
 	} else if (!terminal) {
 		k_sem_give(&sigrok_ws_burst_pool.free_sem);
@@ -3842,12 +3824,12 @@ static void sigrok_ws_burst_slot_release_locked(struct sigrok_ws_stream_queue_it
 		return;
 	}
 	was_data = item != &sigrok_ws_burst_pool.terminal;
-	item->fifo_reserved = NULL;
+	item->frame.fifo_reserved = NULL;
 	item->state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE;
 	item->kind = SIGROK_WS_STREAM_ITEM_FREE;
 	item->owner_session_id = 0U;
 	item->owner_generation = 0U;
-	item->len = 0U;
+	item->frame.len = 0U;
 	if (item->burst_inflight) {
 		if (sigrok_ws_burst_pool.inflight_frames > 0U) {
 			sigrok_ws_burst_pool.inflight_frames--;
@@ -3943,55 +3925,114 @@ void linkr_debugger_ws_sigrok_burst_pool_abort(uint32_t session_id, uint32_t gen
 	k_spin_unlock(&sigrok_ws_burst_pool.lock, key);
 }
 
+/* Both transports pin a normal slot until send completion or abort. TCP
+ * uses a separate FIFO and keeps its lease POPPED throughout, with no WS
+ * owner. The same lock closes allocation before burst DMA can reuse bytes.
+ */
+static struct sigrok_ws_stream_queue_item *sigrok_stream_acquire(
+	struct linkr_debugger_ws_client *client, bool terminal)
+{
+	struct sigrok_ws_stream_queue_item *item = NULL;
+	k_spinlock_key_t key = k_spin_lock(&sigrok_ws_stream_pool.lock);
+
+	sigrok_ws_stream_pool_init_locked();
+	if (sigrok_ws_stream_pool.gate_closed || (client != NULL && !client->connected)) {
+		goto out;
+	}
+	if (terminal) {
+		item = &sigrok_ws_stream_pool.terminal.item;
+		if (item->state != LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE) {
+			item = NULL;
+		}
+	} else {
+		/* Address-ordered first fit. A producer always owns a full frame until
+		 * commit; never move queued bytes or read a producer's pending len.
+		 */
+		struct sigrok_ws_stream_data_slot **link = &sigrok_ws_stream_pool.head;
+		uint8_t *pos = sigrok_ws_stream_storage.data;
+		uint8_t *end = pos + sizeof(sigrok_ws_stream_storage.data);
+
+		while (*link != NULL) {
+			struct sigrok_ws_stream_queue_item *used = &(*link)->item;
+
+			if ((size_t)(used->data - pos) >= LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_BYTES) {
+				break;
+			}
+			pos = used->data + ((used->capacity + 3U) & ~3U);
+			link = &(*link)->next;
+		}
+		if ((size_t)(end - pos) < LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_BYTES) {
+			goto out;
+		}
+		for (size_t i = 0; i < ARRAY_SIZE(sigrok_ws_stream_pool.data); i++) {
+			if (sigrok_ws_stream_pool.data[i].item.state ==
+			    LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE) {
+				sigrok_ws_stream_pool.data[i].next = *link;
+				*link = &sigrok_ws_stream_pool.data[i];
+				item = &(*link)->item;
+				item->data = pos;
+				item->capacity = LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_BYTES;
+				break;
+			}
+		}
+	}
+	if (item != NULL) {
+		item->state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_POPPED;
+		if (client != NULL) {
+			item->owner_session_id = client->session_id;
+			item->owner_generation = client->sigrok_stream_generation;
+		}
+	}
+out:
+	k_spin_unlock(&sigrok_ws_stream_pool.lock, key);
+	return item;
+}
+
 static struct sigrok_ws_stream_queue_item *sigrok_ws_stream_slot_acquire(
 	struct linkr_debugger_ws_client *client, bool terminal)
 {
-	struct sigrok_ws_stream_queue_item *acquired = NULL;
-	k_spinlock_key_t key;
-
 	if (client == NULL || client->session_id == 0U) {
 		return NULL;
 	}
 	if (sigrok_ws_burst_pool_active_for_client(client)) {
 		return sigrok_ws_burst_slot_acquire(client, terminal);
 	}
+	return sigrok_stream_acquire(client, terminal);
+}
 
-	key = k_spin_lock(&sigrok_ws_stream_pool.lock);
-	sigrok_ws_stream_pool_init_locked();
-	if (sigrok_ws_stream_pool.gate_closed || !client->connected) {
-		k_spin_unlock(&sigrok_ws_stream_pool.lock, key);
-		return NULL;
+struct sigrok_linkr_stream_queue_item *linkr_sigrok_tcp_slot_acquire(bool terminal)
+{
+	struct sigrok_ws_stream_queue_item *item = sigrok_stream_acquire(NULL, terminal);
+
+	return item != NULL ? &item->frame : NULL;
+}
+
+uint8_t *linkr_sigrok_tcp_slot_data(struct sigrok_linkr_stream_queue_item *frame)
+{
+	return ((struct sigrok_ws_stream_queue_item *)frame)->data;
+}
+
+static void sigrok_stream_trim_locked(struct sigrok_ws_stream_queue_item *item)
+{
+	if (item->frame.len != 0U && item->frame.len < item->capacity) {
+		item->capacity = item->frame.len;
 	}
-	if (terminal) {
-		struct sigrok_ws_stream_queue_item *item = &sigrok_ws_stream_pool.terminal.item;
+}
 
-		if (linkr_debugger_sigrok_linkr_ws_pool_terminal_has_capacity(
-		    item->state != LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE)) {
-			acquired = item;
-		}
-	} else if (linkr_debugger_sigrok_linkr_ws_pool_data_has_capacity(
-	    sigrok_ws_stream_pool_data_slots_used_locked(client->session_id,
-		client->sigrok_stream_generation), false)) {
-		for (size_t i = 0U; i < ARRAY_SIZE(sigrok_ws_stream_pool.data); i++) {
-			struct sigrok_ws_stream_queue_item *item = &sigrok_ws_stream_pool.data[i].item;
+void linkr_sigrok_tcp_slot_commit(struct sigrok_linkr_stream_queue_item *frame)
+{
+	k_spinlock_key_t key = k_spin_lock(&sigrok_ws_stream_pool.lock);
 
-			if (item->state == LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_FREE) {
-				acquired = item;
-				break;
-			}
-		}
-	}
-
-	if (acquired != NULL) {
-		acquired->fifo_reserved = NULL;
-		acquired->state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_POPPED;
-		acquired->owner_session_id = client->session_id;
-		acquired->owner_generation = client->sigrok_stream_generation;
-		acquired->kind = SIGROK_WS_STREAM_ITEM_FREE;
-		acquired->len = 0U;
-	}
+	sigrok_stream_trim_locked((struct sigrok_ws_stream_queue_item *)frame);
 	k_spin_unlock(&sigrok_ws_stream_pool.lock, key);
-	return acquired;
+}
+
+void linkr_sigrok_tcp_slot_release(struct sigrok_linkr_stream_queue_item *frame)
+{
+	k_spinlock_key_t key = k_spin_lock(&sigrok_ws_stream_pool.lock);
+
+	sigrok_ws_stream_slot_release_locked((struct sigrok_ws_stream_queue_item *)frame);
+	k_spin_unlock(&sigrok_ws_stream_pool.lock, key);
 }
 
 static void sigrok_ws_stream_slot_release(struct sigrok_ws_stream_queue_item *item)
@@ -4296,6 +4337,7 @@ static bool sigrok_ws_stream_put_accounted_item(struct linkr_debugger_ws_client 
 		k_spin_unlock(&sigrok_ws_stream_pool.lock, key);
 		return false;
 	}
+	sigrok_stream_trim_locked(item);
 	item->state = LINKR_DEBUGGER_SIGROK_LINKR_WS_SLOT_QUEUED;
 	sigrok_ws_stream_qbytes_add(client, sigrok_ws_stream_item_alloc_bytes(item));
 	atomic_inc(&client->sigrok_stream_qdepth);
@@ -4794,7 +4836,7 @@ static bool sigrok_ws_queue_event_at(struct linkr_debugger_ws_client *client,
 		sigrok_ws_stream_slot_release(ev_item);
 		return false;
 	}
-	ev_item->len = ev_len;
+	ev_item->frame.len = ev_len;
 	ev_item->kind = SIGROK_WS_STREAM_ITEM_PREFRAMED;
 	memcpy(ev_item->data, ev_buf, ev_len);
 	if (!sigrok_ws_stream_put_accounted_item(client, ev_item)) {
@@ -4949,9 +4991,9 @@ static int sigrok_ws_stream_sink_commit(
 
 	final_chunk = sigrok_ws_stream_sink_final_chunk(session, commit->sample_count);
 	item->kind = SIGROK_WS_STREAM_ITEM_PREFRAMED;
-	item->len = total_len;
+	item->frame.len = total_len;
 	if (!linkr_debugger_sigrok_linkr_stream_queue_bytes_has_capacity(
-	    sigrok_ws_stream_qbytes(client), item->len,
+	    sigrok_ws_stream_qbytes(client), item->frame.len,
 	    LINKR_DEBUGGER_WS_SIGROK_QBYTES_LIMIT, final_chunk,
 	    sigrok_ws_stream_event_item_bytes())) {
 		atomic_inc(&client->sigrok_stream_dropped);
@@ -5040,10 +5082,10 @@ static void sigrok_ws_stream_drain(struct linkr_debugger_ws_client *client)
 			}
 
 			if (!linkr_debugger_sigrok_linkr_coalesce_can_append(coalesced_len,
-			    item->len, LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_BYTES, coalesced_count,
+			    item->frame.len, LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_BYTES, coalesced_count,
 			    LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_FRAMES)) {
 				if (coalesced_count == 0U) {
-					size_t failed_len = item->len;
+					size_t failed_len = item->frame.len;
 
 					atomic_inc(&client->sigrok_stream_dropped);
 					sigrok_ws_stream_free_accounted_item(client, item);
@@ -5062,9 +5104,9 @@ static void sigrok_ws_stream_drain(struct linkr_debugger_ws_client *client)
 			size_t encoded_len = sigrok_ws_stream_encode_item(item,
 				client->tx_buffer + coalesced_len,
 				LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_BYTES - coalesced_len);
-			if (encoded_len == 0U || encoded_len > item->len ||
+			if (encoded_len == 0U || encoded_len > item->frame.len ||
 			    encoded_len > LINKR_DEBUGGER_WS_SIGROK_COALESCE_MAX_BYTES - coalesced_len) {
-				size_t max_len = item->len;
+				size_t max_len = item->frame.len;
 				uint8_t kind = item->kind;
 
 				atomic_inc(&client->sigrok_stream_dropped);
@@ -5584,6 +5626,7 @@ static void linkr_debugger_ws_capture_arena_resume(void *user_data)
 
 int linkr_debugger_ws_init(void)
 {
+	memset(&sigrok_ws_stream_pool, 0, sizeof(sigrok_ws_stream_pool));
 	memset(linkr_debugger_ws_clients, 0, sizeof(linkr_debugger_ws_clients));
 	memset(linkr_debugger_ws_client_sidecars, 0,
 	       sizeof(linkr_debugger_ws_client_sidecars));
