@@ -66,7 +66,7 @@ function buildCapsPayload(fast8Flags: number, wide11Flags: number): Uint8Array {
     0x48,
     0xe8,
     0x01,
-    0x1f,
+    0x3f,
     SigrokModeId.WIDE11,
     wide11Flags,
     11,
@@ -74,7 +74,7 @@ function buildCapsPayload(fast8Flags: number, wide11Flags: number): Uint8Array {
     0x48,
     0xe8,
     0x01,
-    0x1b,
+    0x3b,
   ]);
 }
 
@@ -590,6 +590,27 @@ describe("sigrok frame helpers", () => {
       );
       assert.throws(() => parseFrameData(data), /PACKED_PALETTE2 DATA frame/);
     }
+  });
+
+  it("decodes bounded PERIODIC motifs including partial tails", () => {
+    const decode = (channelMask: number, sampleCount: number, samples: number[]) =>
+      parseFrameData(buildSigrokFrame(0, SigrokFrameType.DATA, buildDataFramePayload({
+        sampleIndex: 0, sampleCount, compression: 8, channelMask, samples,
+      })));
+    const frame = decode(0x7ff, 5, [0, 1, 255, 7]);
+    assert.ok(frame?.type === SigrokFrameType.DATA);
+    assert.deepEqual(frame.samples, Uint8Array.of(0, 1, 255, 7, 0, 1, 255, 7, 0, 1));
+    const full = decode(0x7c, 4096, [31, 0]);
+    assert.ok(full?.type === SigrokFrameType.DATA);
+    assert.equal(full.samples.length, 4096);
+    assert.equal(full.samples[4094], 31);
+    for (const body of [[], [0], [32, 1], Array(65).fill(0)]) {
+      assert.throws(() => decode(0x7c, 4096, body), /PERIODIC/);
+    }
+    assert.throws(() => decode(0x7ff, 5, [0, 1, 0]), /PERIODIC/);
+    assert.throws(() => decode(0x7ff, 5, [0, 8, 0, 0]), /PERIODIC/);
+    assert.throws(() => decode(3, 3, [0, 1]), /PERIODIC/);
+    assert.throws(() => decode(3, 4097, [0, 1]), /PERIODIC/);
   });
 
   it("decodes independent DENSE_BITS golden bodies into compact LE sample units", () => {
@@ -1201,10 +1222,11 @@ describe("SigrokClient", () => {
       SigrokModeFlag.PRE_TRIGGER
     );
     assert.equal(capabilities.caps?.modes[1]?.modeId, SigrokModeId.WIDE11);
-    assert.equal(capabilities.caps?.modes[0]?.compression, 0x1f);
-    assert.equal(capabilities.caps?.modes[1]?.compression, 0x1b);
+    assert.equal(capabilities.caps?.modes[0]?.compression, 0x3f);
+    assert.equal(capabilities.caps?.modes[1]?.compression, 0x3b);
     for (const mode of capabilities.caps?.modes ?? []) {
       assert.equal(mode.compression & SigrokCompressionFlag.DENSE_BITS, 0x10);
+      assert.equal(mode.compression & SigrokCompressionFlag.PERIODIC, 0x20);
     }
     assert.equal(Object.isFrozen(capabilities.caps), true);
     assert.equal(Object.isFrozen(capabilities.caps?.modes), true);

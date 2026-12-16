@@ -47,6 +47,7 @@ COMPRESSION_SINGLE_BITS = 4
 COMPRESSION_SINGLE_BITS_RLE = 5
 COMPRESSION_PACKED_PALETTE2 = 6
 COMPRESSION_DENSE_BITS = 7
+COMPRESSION_PERIODIC = 8
 
 FRAME_HELLO_REQ = 0x01
 FRAME_HELLO_RESP = 0x02
@@ -701,6 +702,15 @@ def decode_sigrok_data_payload(meta: SigrokDataMeta, sample_payload: bytes) -> b
         raise ValueError("DATA sample payload exceeds 4096-byte limit")
     bytes_per_sample = sigrok_bytes_per_sample(meta.channel_mask)
     expected_len = meta.sample_count * bytes_per_sample
+    if meta.compression == COMPRESSION_PERIODIC:
+        period, remainder = divmod(len(sample_payload), bytes_per_sample)
+        if (remainder or not 2 <= period <= 64 or meta.sample_count < 2 * period
+                or expected_len > SIGROK_MAX_SAMPLE_PAYLOAD_BYTES):
+            raise ValueError("PERIODIC invalid period or sample count")
+        limit = 1 << (meta.channel_mask.bit_count() - 8 * (bytes_per_sample - 1))
+        if any(b >= limit for b in sample_payload[bytes_per_sample - 1::bytes_per_sample]):
+            raise ValueError("PERIODIC invalid packed sample")
+        return (sample_payload * ((meta.sample_count + period - 1) // period))[:expected_len]
     if meta.compression == COMPRESSION_DENSE_BITS:
         return _decode_dense_bits(sample_payload, meta.sample_count, meta.channel_mask.bit_count())
     if meta.compression in (COMPRESSION_NONE, COMPRESSION_BIT_PACK):

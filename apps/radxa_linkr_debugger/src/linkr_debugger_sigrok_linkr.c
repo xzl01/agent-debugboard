@@ -1766,6 +1766,27 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 		payload_len = dense_len;
 		selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_DENSE_BITS;
 	}
+	/* A complete packed motif needs no extra header. Limit speculative
+	 * scans even on nearly constant input with an isolated late edge.
+	 */
+	if (sample_count >= 128U && payload_len > bytes_per_sample + 2U) {
+		unsigned probes = 2U;
+
+		for (size_t n = 2U * bytes_per_sample;
+		     n <= 64U * bytes_per_sample && n < payload_len; n += bytes_per_sample) {
+			if (packed[0] != packed[n] || memcmp(packed, packed + n, 8U) != 0) {
+				continue;
+			}
+			if (memcmp(packed, packed + n, packed_len - n) == 0) {
+				payload_len = n;
+				selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_PERIODIC;
+				break;
+			}
+			if (--probes == 0U) {
+				break;
+			}
+		}
+	}
 	if (payload_len > out_len) {
 		return 0U;
 	}
@@ -1790,8 +1811,9 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 		sigrok_linkr_write_dense_bits(packed, sample_count, bytes_per_sample,
 			channel_count, out);
 		break;
+	case LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_PERIODIC:
 	default:
-		memmove(out, packed, expected_len);
+		memmove(out, packed, payload_len);
 		break;
 	}
 	*compression = selected;
@@ -2104,7 +2126,8 @@ void linkr_debugger_sigrok_linkr_caps_init(struct linkr_debugger_sigrok_linkr_ca
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_RLE |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SINGLE_BITS |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
-		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS;
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC;
 
 	caps->modes[1].mode_id = LINKR_DEBUGGER_SIGROK_LINKR_MODE_WIDE11;
 	caps->modes[1].mode_flags = LINKR_DEBUGGER_SIGROK_LINKR_MODE_FLAG_CONTINUOUS |
@@ -2119,7 +2142,8 @@ void linkr_debugger_sigrok_linkr_caps_init(struct linkr_debugger_sigrok_linkr_ca
 	caps->modes[1].compression = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_BIT_PACK |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_RLE |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
-		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS;
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC;
 }
 
 void linkr_debugger_sigrok_linkr_session_reset(struct linkr_debugger_sigrok_linkr_session *session)
