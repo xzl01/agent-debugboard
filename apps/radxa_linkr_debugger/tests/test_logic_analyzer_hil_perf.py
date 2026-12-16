@@ -359,6 +359,16 @@ class SigrokDataDecoderTests(unittest.TestCase):
             return runner.decode_sigrok_data_payload(meta, payload)
         return ws_decoder.decode_data_payload(asdict(meta), payload)
 
+    def test_periodic_motifs(self) -> None:
+        for module in (runner, ws_decoder):
+            self.assertEqual(self.decode(module, 4096, 0x7c, 8, bytes(range(32))), bytes(range(32)) * 128)
+            wide = bytes.fromhex("0001ff07")
+            self.assertEqual(self.decode(module, 5, 0x7ff, 8, wide), wide * 2 + wide[:2])
+            for count, mask, body in [(3, 3, bytes(2)), (4097, 3, bytes(2)), (200, 3, bytes(65)),
+                                      (5, 3, bytes([0, 4])), (5, 0x7ff, bytes(3)), (5, 3, b"")]:
+                with self.assertRaisesRegex(ValueError, "PERIODIC"):
+                    self.decode(module, count, mask, 8, body)
+
     def test_dense_bits_golden_vectors(self) -> None:
         vectors = [
             (0x024B, 9, "2088418a391f", bytes([0, 1, 2, 3, 4, 5, 6, 7, 31])),

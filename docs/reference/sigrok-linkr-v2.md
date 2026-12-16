@@ -112,9 +112,10 @@ The Web UI always sends `pre_samples=0`.
 | 2 | SINGLE_BITS | Supports chronological 1-bit SINGLE payloads and their RLE form |
 | 3 | PALETTE2 | Supports two-value palettes with one LSB-first selector bit per sample |
 | 4 | DENSE_BITS | Supports chronological N-bit packing across sample boundaries, codec 7 |
+| 5 | PERIODIC | Supports exact repetition of a packed motif, codec 8 |
 
 These are compression capability flags, not a bitmap indexed by codec ID.
-The current FAST8 and WIDE11 compression masks are 31 and 27 respectively.
+The current FAST8 and WIDE11 compression masks are 63 and 59 respectively. Update receivers before streaming from this firmware; CAPS advertises support but CONFIG does not negotiate individual codecs.
 
 ### CONFIG_REQ (12 bytes)
 
@@ -243,6 +244,7 @@ Sample indices wrap modulo 24 bits; wrap is not a terminal condition.
 | 5 | SINGLE_BITS_RLE | RLE over the chronological packed bytes |
 | 6 | PACKED_PALETTE2 | Two packed sample values plus one selector bit per sample |
 | 7 | DENSE_BITS | Exactly popcount(channel_mask) bits per chronological sample, LSB-first |
+| 8 | PERIODIC | Repeat a packed sample sequence up to sample_count |
 
 **Sample Formats**:
 
@@ -315,6 +317,21 @@ GPIO number as a payload bit offset. Decoders expand each sample back to the
 usual `ceil(k/8)` little-endian bytes. For example, mask `0x024b` and samples
 `0,1,2,3,4,5,6,7,31` produce `20 88 41 8a 39 1f`. Truncation, trailing bytes,
 invalid masks/counts and nonzero padding are errors, not partial frames.
+
+**PERIODIC (compression=8)**:
+
+The body is one motif of 2–64 ordinary BIT_PACK sample units. Divide the body
+length by the packed unit width to recover the period; reject fractional units,
+bits outside the active width, fewer than two complete periods, and expanded
+length above 4096 bytes. Repeat from the first unit of this frame, truncating
+the last copy at sample_count. No state is carried across frames. For example,
+`1f 00` with five active channels and count 5 expands to `1f 00 1f 00 1f`.
+
+The sender considers packed chunks of at least 128 samples. It filters candidates
+by their first eight bytes and verifies at most two candidates against the
+entire chunk. Only an exact match strictly shorter than the best existing body
+wins. A missed period costs bandwidth, never samples. A 4096-sample repeating
+five-channel 31..0 counter has a 32-byte body (49-byte frame).
 
 The packed encoder compares valid BIT_PACK, sample-value RLE, two-value palette
 and DENSE_BITS candidates before modifying its input. RLE is a candidate only

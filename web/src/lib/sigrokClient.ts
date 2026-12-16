@@ -107,6 +107,7 @@ export const SigrokCompression = {
   SINGLE_BITS_RLE: 5,
   PACKED_PALETTE2: 6,
   DENSE_BITS: 7,
+  PERIODIC: 8,
 } as const;
 
 export type SigrokCompression = typeof SigrokCompression[keyof typeof SigrokCompression];
@@ -118,6 +119,7 @@ export const SigrokCompressionFlag = {
   SINGLE_BITS: 1 << 2,
   PALETTE2: 1 << 3,
   DENSE_BITS: 1 << 4,
+  PERIODIC: 1 << 5,
 } as const;
 
 export interface SigrokHeader {
@@ -502,6 +504,30 @@ function decodeSigrokDataSamples(meta: SigrokDataMeta, packed: Uint8Array): Uint
     }
     case SigrokCompression.PACKED_PALETTE2:
       return decodePackedPalette2Samples(packed, meta.sampleCount, meta.channelMask);
+    case SigrokCompression.PERIODIC: {
+      if (meta.channelMask === 0 || (meta.channelMask & ~0x07ff) !== 0) {
+        throw new Error("PERIODIC DATA frame has invalid channel mask");
+      }
+      const { activeChannelCount, bytesPerSample } = getPackedSampleWidth(meta.channelMask);
+      const period = packed.length / bytesPerSample;
+      const size = meta.sampleCount * bytesPerSample;
+      if (!Number.isInteger(period) || period < 2 || period > 64 ||
+          meta.sampleCount < 2 * period || size > 4096) {
+        throw new Error("PERIODIC DATA frame has invalid period or sample count");
+      }
+      const highLimit = 1 << (activeChannelCount - 8 * (bytesPerSample - 1));
+      for (let i = bytesPerSample - 1; i < packed.length; i += bytesPerSample) {
+        if (packed[i] >= highLimit) {
+          throw new Error("PERIODIC DATA frame has invalid packed sample");
+        }
+      }
+      const decoded = new Uint8Array(size);
+      decoded.set(packed);
+      for (let i = packed.length; i < size; i *= 2) {
+        decoded.copyWithin(i, 0, i);
+      }
+      return decoded;
+    }
     case SigrokCompression.DENSE_BITS:
       return decodeDenseBitsSamples(packed, meta.sampleCount, meta.channelMask);
     default:

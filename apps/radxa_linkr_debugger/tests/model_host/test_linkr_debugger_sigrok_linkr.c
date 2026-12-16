@@ -2170,7 +2170,8 @@ static void test_caps_init(void)
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_RLE |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SINGLE_BITS |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
-		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS));
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC));
 	assert(caps.modes[1].mode_id == LINKR_DEBUGGER_SIGROK_LINKR_MODE_WIDE11);
 	assert(caps.modes[1].channel_count == 11U);
 	assert((caps.modes[1].mode_flags & LINKR_DEBUGGER_SIGROK_LINKR_MODE_FLAG_PRE_TRIGGER) != 0U);
@@ -2180,7 +2181,8 @@ static void test_caps_init(void)
 		(LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_BIT_PACK |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_RLE |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
-		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS));
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC));
 	assert(LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_DENSE_BITS == 7U);
 	assert(LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS == 0x10U);
 }
@@ -2712,12 +2714,13 @@ static void test_packed_sender_multiple_deferred_frames_fit_tx_buffer(void)
 	uint8_t wide_alternating[LINKR_DEBUGGER_LA_STREAM_MAX_SINK_CHUNK_SAMPLES];
 	size_t pos = 0U;
 
+	/* Keep these capacity fixtures incompressible by the short motif codec. */
 	memset(zeros, 0, sizeof(zeros));
 	for (size_t i = 0U; i < sizeof(alternating); i++) {
-		alternating[i] = (uint8_t)(i % 3U);
+		alternating[i] = (uint8_t)(i % 251U);
 	}
 	for (size_t i = 0U; i < sizeof(wide_alternating); i++) {
-		wide_alternating[i] = (uint8_t)(i % 3U);
+		wide_alternating[i] = (uint8_t)(i % 251U);
 	}
 
 	for (uint8_t i = 0U; i < 16U; i++) {
@@ -2768,7 +2771,7 @@ static void test_packed_sender_4096_fast8_frame_capacity_boundary(void)
 	size_t len;
 
 	for (size_t i = 0U; i < sizeof(packed); i++) {
-		packed[i] = (uint8_t)(i % 3U);
+		packed[i] = (uint8_t)(i % 251U);
 	}
 	len = linkr_debugger_sigrok_linkr_encode_packed_data_frame(0U,
 		LINKR_DEBUGGER_LA_STREAM_MAX_PACKED_CHUNK_SAMPLES, 0x00ffU,
@@ -2862,6 +2865,29 @@ static void assert_encoded_body(enum linkr_debugger_la_stream_payload_format for
 	assert(memcmp(frame + TEST_DATA_PREFIX_BYTES, expected, expected_len) == 0);
 	/* Failed candidates must not have dirtied the tail beyond the winning body. */
 	assert(memcmp(frame + len, before + len, sizeof(frame) - len) == 0);
+}
+
+static void test_periodic_exact_and_late_edge(void)
+{
+	uint8_t packed[4096];
+
+	for (size_t i = 0U; i < sizeof(packed); i++) {
+		packed[i] = (uint8_t)(31U - i % 32U);
+	}
+	for (unsigned alias = 0U; alias < 2U; alias++) {
+		assert_encoded_body(LINKR_DEBUGGER_LA_STREAM_PAYLOAD_PACKED_LE_BYTES,
+			0x7cU, 4096U, packed, sizeof(packed), 8U, packed, 32U, alias);
+		assert_encoded_body(LINKR_DEBUGGER_LA_STREAM_PAYLOAD_PACKED_LE_BYTES,
+			0x7cU, 4095U, packed, sizeof(packed) - 1U, 8U, packed, 32U, alias);
+	}
+	packed[4095] ^= 1U;
+	assert_encoded_body(LINKR_DEBUGGER_LA_STREAM_PAYLOAD_PACKED_LE_BYTES,
+		0xffU, 4096U, packed, sizeof(packed), 1U, packed, sizeof(packed), true);
+	for (size_t i = 0U; i < sizeof(packed); i++) {
+		packed[i] = (uint8_t)(i % 6U);
+	}
+	assert_encoded_body(LINKR_DEBUGGER_LA_STREAM_PAYLOAD_PACKED_LE_BYTES,
+		0x7ffU, 2048U, packed, sizeof(packed), 8U, packed, 6U, true);
 }
 
 static void test_dense_bits_independent_golden_vectors(void)
@@ -3712,6 +3738,7 @@ static void test_arbiter_sigrok_linkr_owner(void)
 
 int main(void)
 {
+	test_periodic_exact_and_late_edge();
 	test_dense_bits_independent_golden_vectors();
 	test_dense_bits_widths_odd_tails_and_byte_aligned_raw();
 	test_dense_bits_preserves_shorter_old_codecs_and_ties();
