@@ -16,3 +16,6 @@ ASSERT((__bss_start & 0x7fff) == 0, "generic BSS alignment")
  */
 ASSERT(_image_ram_size <= 0x7A000,
        "RAM image exceeds 499712 B: _image_ram_size must stay <= 0x7A000, reserving 32768 B of 532480 B")
+#ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+ASSERT(_image_ram_size + 10 * 1024 <= 0x7A000, "AMP must retain 32 KiB free across both cores")
+#endif

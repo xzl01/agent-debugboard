@@ -11,7 +11,7 @@ manifest:
   projects:
     - name: zephyr
       remote: zephyrproject-rtos
-      revision: f3fc249035296b87c75fa808b3abf78829fe9378
+      revision: edc0fe45e251586fb28caba052f9cc74e1615115
       clone-depth: 1
       import:
         name-allowlist:

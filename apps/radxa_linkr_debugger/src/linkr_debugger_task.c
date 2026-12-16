@@ -644,23 +644,25 @@ static bool task_load_and_validate(void)
 
 static bool task_initialize_empty_store(const uint8_t catalog[32])
 {
-	struct task_manifest manifest;
+	/* TASK_LOCK is held. Reuse the load buffer instead of putting a
+	 * second manifest on the boot thread stack. */
+	struct task_manifest *manifest = &task_work.manifest;
 
-	memset(&manifest, 0, sizeof(manifest));
-	manifest.magic = TASK_MANIFEST_MAGIC;
-	manifest.version = TASK_MANIFEST_VERSION;
-	manifest.size = sizeof(manifest);
-	task_backend_random(manifest.store_id, sizeof(manifest.store_id));
+	memset(manifest, 0, sizeof(*manifest));
+	manifest->magic = TASK_MANIFEST_MAGIC;
+	manifest->version = TASK_MANIFEST_VERSION;
+	manifest->size = sizeof(*manifest);
+	task_backend_random(manifest->store_id, sizeof(manifest->store_id));
 	/* RFC 4122 variant and random-version UUID formatting. */
-	manifest.store_id[6] = (uint8_t)((manifest.store_id[6] & 0x0fU) | 0x40U);
-	manifest.store_id[8] = (uint8_t)((manifest.store_id[8] & 0x3fU) | 0x80U);
-	memcpy(manifest.catalog_fingerprint, catalog,
-	       sizeof(manifest.catalog_fingerprint));
-	linkr_debugger_task_sha256_digest(NULL, 0U, manifest.full_ir_digest);
-	if (task_backend_save_one(TASK_KEY_MANIFEST, &manifest, sizeof(manifest)) < 0) {
+	manifest->store_id[6] = (uint8_t)((manifest->store_id[6] & 0x0fU) | 0x40U);
+	manifest->store_id[8] = (uint8_t)((manifest->store_id[8] & 0x3fU) | 0x80U);
+	memcpy(manifest->catalog_fingerprint, catalog,
+	       sizeof(manifest->catalog_fingerprint));
+	linkr_debugger_task_sha256_digest(NULL, 0U, manifest->full_ir_digest);
+	if (task_backend_save_one(TASK_KEY_MANIFEST, manifest, sizeof(*manifest)) < 0) {
 		return false;
 	}
-	task_runtime.manifest = manifest;
+	task_runtime.manifest = *manifest;
 	memset(&task_runtime.layout, 0, sizeof(task_runtime.layout));
 	task_runtime.active_ir[0] = '\0';
 	return true;

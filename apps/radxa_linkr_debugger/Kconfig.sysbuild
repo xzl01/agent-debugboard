@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+source "$(ZEPHYR_BASE)/share/sysbuild/Kconfig"
+
+config LINKR_AMP
+	bool "Experimental M33_1 Sigrok worker"
+	depends on BOARD_RPI_PICO2_RP2350A_M33_0_MCUBOOT
+	help
+	  Embed the SRAM-only worker in the main MCUboot image.

@@ -6,11 +6,30 @@ Radxa Linkr Debugger 固件的详细构建流程、产物说明和 CI/release as
 
 ## Zephyr 基线
 
-`west.yml` 固定到 `f3fc249035296b87c75fa808b3abf78829fe9378`
-（2026-11-06 查询的 main，4.5.99 开发快照），不使用浮动分支；导入模块也须随该
+`west.yml` 固定到 `edc0fe45e251586fb28caba052f9cc74e1615115`
+（2026-12-16 查询的 main，4.5.99 开发快照），不使用浮动分支；导入模块也须随该
 清单更新。本基线要求 CMake 3.28 以上和 Python 3.12 以上，Nix shell 提供
 Zephyr SDK 1.0.1。RP2350 target 以及应用 overlay/conf 文件名改用 `m33_0`；
 旧 `m33` 构建目录须经过 pristine 完整重建，不能直接沿用。
+
+## 双 M33 实验构建（AMP）
+
+配置工作区后用 `make firmware AMP=1` 构建双核版，普通 `make firmware` 保持单核。
+两者会重建同一目录。直接使用 west 时在 sysbuild 命令末尾加
+`-- -DSB_CONFIG_LINKR_AMP=y`。副核镜像嵌入主应用，主核在 Zephyr 的 PCBS
+启动器运行前完成复制。MCUboot 和 Flash 分区不变，只使用合成 UF2 或原 OTA 包，
+无需单独烧写副核。单核和双核版均在主核启用 LTO 和本地中断表生成以满足镜像预算。
+
+主核独占外设并校验 Sigrok 采样，副核在 5 KiB SRAM 内运行，从 5 KiB 共享区
+读取 256–4096 字节的采样副本，计算 RLE 长度。任务忙碌或未及时完成时主核
+直接本地计算。此回退仅覆盖任务，不覆盖上游启动握手卡住的情况。
+
+按 [HIL 规范](../testing/hil-functional-test-spec.md) 操作，在多通道 packed 采集前后
+用 CDC Shell 执行 `amp`。状态 0/1/2/3 分别表示启动、就绪、处理中、已完成。
+使用恒定输入检查 `completed`（完成）、`used`（主核采纳）与 `late`（未及时完成）。
+单字节原地编码时，如果前三个采样值不全相同，第一段 RLE 会覆盖尚未读取的数据，
+因此直接跳过 RLE 和副核提交。此时计数不增长也要与单核比较解码结果、丢样数和吞吐。
+默认启用前还要验证 Flash 写入、OTA 回滚和冷启动。
 
 ## Nix 工作流
 
@@ -98,7 +117,7 @@ Web generator。HIL 需单独授权并遵循[功能测试规范](../testing/hil-
 ## 内嵌 Web 压缩与资源门禁
 
 固件 Web bundle 以 **Zopfli 1.0.3** 生成的**标准 gzip**嵌入。CMake 查找真实
-`zopfli` 可执行文件，并用 `--i15` 调用
+`zopfli` 可执行文件，并用 `--i30` 调用
 `apps/radxa_linkr_debugger/scripts/zopfli_compress.py`；脚本校验 gzip 无
 optional header 且 `mtime=0`，解压必须逐字节等于源文件，并检查重复压缩可复现。
 `generate_inc_file_for_target` 只对已验证的 gzip 字节做 hex 编码，禁止再次用

@@ -27,7 +27,7 @@ def compress(zopfli: str, source: Path, output: Path) -> None:
         raise ValueError("gzip output must not overwrite the source")
     original = source.read_bytes()
     output.parent.mkdir(parents=True, exist_ok=True)
-    command = [zopfli, "--i15", "-c", str(source)]
+    command = [zopfli, "--i30", "-c", str(source)]
     # A sibling temporary file keeps replace atomic, even on separate mounts.
     temporary = tempfile.NamedTemporaryFile(
         dir=output.parent, prefix=f".{output.name}.", suffix=".tmp", delete=False

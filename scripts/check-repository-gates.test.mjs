@@ -382,7 +382,7 @@ test("Zopfli Python CLI rejects invalid or non-reproducible output atomically", 
       const executable = path.join(root, `zopfli-${mode}`);
       await writeFile(executable, `#!/usr/bin/env python3
 import gzip, pathlib, sys
-assert sys.argv[1:3] == ["--i15", "-c"]
+assert sys.argv[1:3] == ["--i30", "-c"]
 source = pathlib.Path(sys.argv[3]).read_bytes()
 mode = ${JSON.stringify(mode)}
 if mode == "failure":

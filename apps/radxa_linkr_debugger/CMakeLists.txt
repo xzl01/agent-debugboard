@@ -36,6 +36,14 @@ endif()
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(radxa_linkr_debugger)
 
+if(CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE)
+  set(worker_bin ${CMAKE_BINARY_DIR}/../linkr_worker/zephyr/zephyr.bin)
+  set_source_files_properties(${worker_bin} PROPERTIES GENERATED TRUE)
+  generate_inc_file_for_target(app ${worker_bin}
+    ${ZEPHYR_BINARY_DIR}/include/generated/linkr_worker.inc)
+  target_sources(app PRIVATE src/linkr_debugger_amp.c)
+endif()
+
 zephyr_linker_sources(SECTIONS sections-rom.ld)
 zephyr_linker_sources(RAM_SECTIONS SORT_KEY 0 sections-ram.ld)
 zephyr_iterable_section(NAME http_resource_desc_linkr_debugger_http_service

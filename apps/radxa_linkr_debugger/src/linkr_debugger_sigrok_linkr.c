@@ -5,6 +5,10 @@
  */
 
 #include "linkr_debugger_sigrok_linkr.h"
+#include "linkr_debugger_rle.h"
+#ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+#include "linkr_debugger_amp.h"
+#endif
 #include "linkr_debugger_logic_analyzer.h"
 #include "linkr_debugger_capture_arbiter.h"
 
@@ -1596,40 +1600,6 @@ size_t linkr_debugger_sigrok_linkr_compress_rle_if_smaller(
 	return out_pos < normal_len ? out_pos : 0U;
 }
 
-static size_t sigrok_linkr_rle_size_if_smaller(
-	const uint8_t *samples,
-	uint32_t count,
-	uint8_t bytes_per_sample,
-	bool in_place)
-{
-	size_t normal_len = (size_t)count * bytes_per_sample;
-	size_t out_pos = 0U;
-	uint32_t i = 0U;
-
-	if (samples == NULL || count == 0U || bytes_per_sample == 0U || normal_len == 0U) {
-		return 0U;
-	}
-	while (i < count) {
-		const uint8_t *current = &samples[(size_t)i * bytes_per_sample];
-		uint16_t run_count = 1U;
-		size_t needed = (size_t)bytes_per_sample + 2U;
-
-		while (i + run_count < count && run_count < UINT16_MAX &&
-		       memcmp(current, &samples[(size_t)(i + run_count) * bytes_per_sample],
-			bytes_per_sample) == 0) {
-			run_count++;
-		}
-		if (out_pos + needed >= normal_len ||
-		    (in_place && out_pos + needed > (size_t)(i + run_count) * bytes_per_sample)) {
-			return 0U;
-		}
-		out_pos += needed;
-		i += run_count;
-	}
-
-	return out_pos;
-}
-
 static uint16_t sigrok_linkr_read_packed_sample(
 	const uint8_t *samples,
 	uint32_t index,
@@ -1642,6 +1612,38 @@ static uint16_t sigrok_linkr_read_packed_sample(
 		sample |= (uint16_t)samples[offset + 1U] << 8U;
 	}
 	return sample;
+}
+
+/* Fold four one-byte samples at a time. Testing the union of the lanes
+ * preserves the all-samples range check even for unaligned, in-place input.
+ */
+static bool sigrok_linkr_samples_valid(const uint8_t *samples, uint16_t count,
+				      uint8_t width, uint16_t limit)
+{
+	if (width == 1U) {
+		uint32_t bits = 0U;
+
+		if (limit == UINT8_MAX) {
+			return true;
+		}
+		while (count >= 4U) {
+			uint32_t word;
+
+			memcpy(&word, samples, sizeof(word));
+			bits |= word;
+			samples += 4;
+			count -= 4U;
+		}
+		if (bits & ~((uint32_t)limit * 0x01010101U)) {
+			return false;
+		}
+	}
+	for (uint32_t i = 0U; i < count; i++) {
+		if (sigrok_linkr_read_packed_sample(samples, i, width) > limit) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static bool sigrok_linkr_payload_alias_valid(const uint8_t *samples, size_t samples_len,
@@ -1689,6 +1691,29 @@ static void sigrok_linkr_write_dense_bits(const uint8_t *samples, uint16_t count
 	uint8_t pending_bits = 0U;
 	size_t out_pos = 0U;
 
+	/* Four narrow samples always fit in a 32-bit accumulator, including
+	 * the 4-bit remainder from an odd channel count. Load before storing:
+	 * the stream encoder is also called with samples == out.
+	 */
+	if (bytes_per_sample == 1U && channel_count < 8U) {
+		while (count >= 4U) {
+			uint32_t group = samples[3];
+
+			group = (group << channel_count) | samples[2];
+			group = (group << channel_count) | samples[1];
+			group = (group << channel_count) | samples[0];
+			pending |= group << pending_bits;
+			pending_bits += 4U * channel_count;
+			while (pending_bits >= 8U) {
+				out[out_pos++] = (uint8_t)pending;
+				pending >>= 8U;
+				pending_bits -= 8U;
+			}
+			samples += 4;
+			count -= 4U;
+		}
+	}
+
 	for (uint32_t i = 0U; i < count; i++) {
 		/* Read the whole sample before emitting bytes over an in-place input. */
 		uint16_t sample = sigrok_linkr_read_packed_sample(samples, i, bytes_per_sample);
@@ -1719,7 +1744,7 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	uint8_t channel_count = (uint8_t)__builtin_popcount((unsigned)channel_mask);
 	size_t expected_len = (size_t)sample_count * bytes_per_sample;
 	size_t payload_len;
-	size_t rle_len;
+	size_t rle_len = 0U;
 	size_t palette_len;
 	size_t dense_len;
 	uint16_t palette0;
@@ -1734,21 +1759,39 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	    !sigrok_linkr_payload_alias_valid(packed, packed_len, out, out_len)) {
 		return 0U;
 	}
-	/* Validate every sample before planning or writing any candidate. */
+	/* A one-byte in-place RLE run needs three input bytes before its
+	 * first write. Reject an impossible prefix before copying to CPU1.
+	 */
+	bool skip_rle = packed == out && bytes_per_sample == 1U &&
+		(sample_count < 3U || packed[0] != packed[1] || packed[1] != packed[2]);
+#ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+	/* CPU1 can scan a private copy while CPU0 validates the original. */
+	bool submitted = !skip_rle &&
+		linkr_amp_submit(packed, sample_count, bytes_per_sample, packed == out);
+#endif
 	sample_limit = (uint16_t)((1U << channel_count) - 1U);
-	for (uint32_t i = 0U; i < sample_count; i++) {
-		if ((sigrok_linkr_read_packed_sample(packed, i, bytes_per_sample) &
-		     (uint16_t)~sample_limit) != 0U) {
-			return 0U;
+	if (!sigrok_linkr_samples_valid(packed, sample_count, bytes_per_sample, sample_limit)) {
+#ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+		if (submitted) {
+			(void)linkr_amp_collect(&rle_len);
 		}
+#endif
+		return 0U;
 	}
 
 	/* Only feasible RLE prefixes may compete with palette/raw/dense. */
 	payload_len = expected_len;
 	palette_len = ((size_t)bytes_per_sample * 2U) + ((size_t)sample_count + 7U) / 8U;
 	dense_len = ((size_t)sample_count * channel_count + 7U) / 8U;
-	rle_len = sigrok_linkr_rle_size_if_smaller(packed, sample_count,
-		bytes_per_sample, packed == out);
+#ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+	if (submitted && linkr_amp_collect(&rle_len)) {
+		skip_rle = true;
+	}
+#endif
+	if (!skip_rle) {
+		rle_len = sigrok_linkr_rle_size_if_smaller(packed, sample_count,
+			bytes_per_sample, packed == out);
+	}
 	if (rle_len > 0U) {
 		payload_len = rle_len;
 		selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_BIT_PACK_RLE;
@@ -1784,6 +1827,13 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 
 	switch (selected) {
 	case LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_BIT_PACK_RLE:
+		/* A three-byte result proves the entire frame is one 8-bit run. */
+		if (rle_len == 3U) {
+			out[0] = (uint8_t)palette0;
+			out[1] = (uint8_t)sample_count;
+			out[2] = (uint8_t)(sample_count >> 8U);
+			break;
+		}
 		(void)linkr_debugger_sigrok_linkr_compress_rle_if_smaller(packed,
 			sample_count, bytes_per_sample, out, out_len);
 		break;

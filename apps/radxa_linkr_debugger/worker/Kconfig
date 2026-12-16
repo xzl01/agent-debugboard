@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+source "Kconfig.zephyr"
+
+# Required by Pico HAL runtime_init.c even without Zephyr GPIO devices.
+config PICOSDK_USE_GPIO
+	default y

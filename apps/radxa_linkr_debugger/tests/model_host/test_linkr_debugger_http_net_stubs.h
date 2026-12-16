@@ -188,14 +188,31 @@ struct linkr_debugger_http_resource_stub {
 	const char *path;
 	void *detail;
 };
+#ifdef __APPLE__
+/* Mach-O ASan pads section entries. Register a contiguous table instead. */
+static struct linkr_debugger_http_resource_stub http_resources[128];
+static size_t http_resource_count;
+#define __start_http_test_resources http_resources
+#define __stop_http_test_resources (http_resources + http_resource_count)
+#define HTTP_RESOURCE_DEFINE(name_, service_, path_, detail_)                               \
+	static const struct linkr_debugger_http_resource_stub name_ = {path_, detail_};      \
+	static void __attribute__((constructor)) register_##name_(void)                    \
+	{                                                                                  \
+		if (http_resource_count >= sizeof(http_resources) / sizeof(http_resources[0])) { \
+			__builtin_trap();                                                       \
+		}                                                                              \
+		http_resources[http_resource_count++] = name_;                                \
+	}
+#else
+extern const struct linkr_debugger_http_resource_stub __start_http_test_resources[];
+extern const struct linkr_debugger_http_resource_stub __stop_http_test_resources[];
 #define HTTP_RESOURCE_DEFINE(name_, service_, path_, detail_)                                      \
 	static const struct linkr_debugger_http_resource_stub name_ __attribute__((                \
 		section("http_test_resources"), used, aligned(sizeof(void *)))) = {path_, detail_}
+#endif
 #define HTTP_SERVICE_DEFINE(name_, host_, port_, concurrent_, backlog_, detail_, fallback_,        \
 			    config_)                                                               \
 	struct linkr_debugger_http_service_stub name_ = {.res_fallback = fallback_}
-extern const struct linkr_debugger_http_resource_stub __start_http_test_resources[];
-extern const struct linkr_debugger_http_resource_stub __stop_http_test_resources[];
 
 enum json_tokens {
 	JSON_TOK_STRING_BUF,

@@ -2885,7 +2885,7 @@ static void test_dense_bits_independent_golden_vectors(void)
 
 static void test_dense_bits_widths_odd_tails_and_byte_aligned_raw(void)
 {
-	const uint16_t counts[] = {13U, 17U};
+	const uint16_t counts[] = {13U, 14U, 15U, 16U, 17U};
 	uint16_t samples[17];
 	uint8_t packed[34];
 	uint8_t dense[34];
@@ -2918,6 +2918,16 @@ static void test_dense_bits_widths_odd_tails_and_byte_aligned_raw(void)
 
 static void test_dense_bits_preserves_shorter_old_codecs_and_ties(void)
 {
+	uint8_t idle[4096];
+
+	memset(idle, 0x1d, sizeof(idle));
+	for (unsigned int alias = 0U; alias < 2U; alias++) {
+		assert_encoded_body(LINKR_DEBUGGER_LA_STREAM_PAYLOAD_PACKED_LE_BYTES,
+			0x007cU, sizeof(idle), idle, sizeof(idle),
+			LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_BIT_PACK_RLE,
+			(uint8_t[]){0x1dU, 0U, 16U}, 3U, alias != 0U);
+	}
+
 	const uint8_t raw[] = {0x1fU};
 	uint8_t uniform[24] = {0U};
 	uint8_t palette[16];
@@ -3029,6 +3039,13 @@ static void test_codec_validation_and_capacity_fail_before_write(void)
 	assert_codec_rejected_without_write(format, 0U, 1U, packed, 0U, capacity);
 	assert_codec_rejected_without_write(format, 16U, 1U, packed, 15U, capacity);
 	assert_codec_rejected_without_write(format, 4097U, 1U, packed, sizeof(packed), capacity);
+	/* Invalid bit in any packed lane or in the scalar tail, unaligned input. */
+	for (size_t i = 1U; i <= 11U; i++) {
+		packed[i] = 0x20U;
+		assert_codec_rejected_without_write(format, 11U, 0x007cU,
+			packed + 1U, 11U, capacity);
+		packed[i] = 0U;
+	}
 	assert_codec_rejected_without_write(format, 16U, 1U, packed, 16U,
 		TEST_DATA_PREFIX_BYTES + 1U);
 	packed[15] = 2U;
