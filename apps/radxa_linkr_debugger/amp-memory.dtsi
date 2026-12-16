@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
+/* Keep CPU0, exchanged data and the SRAM-only CPU1 image disjoint. */
+&sram0 {
+	reg = <0x20000000 DT_SIZE_K(510)>;
+};
+
+/ {
+	linkr_mailbox: memory@2007f800 {
+		compatible = "mmio-sram";
+		reg = <0x2007f800 DT_SIZE_K(5)>;
+	};
+
+	linkr_cpu1: memory@20080c00 {
+		compatible = "mmio-sram";
+		reg = <0x20080c00 DT_SIZE_K(5)>;
+	};
+};

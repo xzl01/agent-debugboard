@@ -1341,6 +1341,10 @@ static void test_stream_sink_contiguous_fast8_subsets_match_generic(void)
 	assert_fast8_selection_matches_generic(low, sizeof(low), 0U, 31U, 64U);
 	assert_fast8_selection_matches_generic(high, sizeof(high), UINT32_MAX, 31U, 64U);
 	assert_fast8_selection_matches_generic(five, sizeof(five), 0U, 1023U, 4096U);
+	/* Cover every sub-word tail and alignment on both sides of the wrap. */
+	for (uint32_t before = 1U; before <= 8U; before++) {
+		assert_fast8_selection_matches_generic(five, sizeof(five), 0U, before, 15U);
+	}
 }
 
 static void test_stream_sink_wide11_large_random_lane_wraps_match_generic(void)

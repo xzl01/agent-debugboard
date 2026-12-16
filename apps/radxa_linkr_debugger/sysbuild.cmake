@@ -2,6 +2,23 @@
 #
 # Copyright (c) Radxa Computer (Shenzhen) Co., Ltd.
 #
+if(SB_CONFIG_LINKR_AMP)
+  ExternalZephyrProject_Add(
+    APPLICATION linkr_worker
+    SOURCE_DIR ${APP_DIR}/worker
+    BOARD rpi_pico2/rp2350a/m33_1
+    BUILD_ONLY TRUE
+  )
+  add_dependencies(${DEFAULT_IMAGE} linkr_worker)
+  set(${DEFAULT_IMAGE}_EXTRA_DTC_OVERLAY_FILE ${APP_DIR}/amp.overlay
+      CACHE INTERNAL "Enable the Pico CPU1 launcher")
+endif()
+
+# Keep both capture paths within the same flash budget and optimize the
+# primary core identically when comparing single-core and AMP builds.
+set_config_bool(${DEFAULT_IMAGE} CONFIG_ISR_TABLES_LOCAL_DECLARATION y)
+set_config_bool(${DEFAULT_IMAGE} CONFIG_LTO y)
+
 # Post-sysbuild combined UF2 generation. The app CMakeLists.txt regenerates
 # the app-only UF2 from the signed hex during its own build step, but the
 # combined MCUboot+app UF2 must wait until both images are fully built.

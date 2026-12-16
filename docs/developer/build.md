@@ -7,13 +7,37 @@ reference for the Radxa Linkr Debugger firmware.
 
 ## Zephyr baseline
 
-`west.yml` pins Zephyr `f3fc249035296b87c75fa808b3abf78829fe9378`
-(4.5.99 development snapshot, main as queried on 2026-11-06), not a floating
+`west.yml` pins Zephyr `edc0fe45e251586fb28caba052f9cc74e1615115`
+(4.5.99 development snapshot, main as queried on 2026-12-16), not a floating
 branch. Update the imported modules with that manifest. This baseline requires
 CMake 3.28 or newer and Python 3.12 or newer; the Nix shell provides Zephyr SDK
 1.0.1. RP2350 targets now use `m33_0`, including the application overlay and
 configuration filenames; do not reuse the old `m33` build directory without a
 pristine rebuild.
+
+## Experimental dual M33 (AMP)
+
+After workspace setup, run `make firmware AMP=1` to opt in, or `make firmware`
+for the single-core baseline. Both replace the same build directory. Direct
+west builds can append `-- -DSB_CONFIG_LINKR_AMP=y` to the sysbuild command.
+Use only the combined UF2 or the normal OTA payload. The worker is embedded
+inside the application, not a separate flash target. CPU0 copies it before
+Zephyr's PCBS launcher runs. MCUboot and the flash partitions are unchanged.
+Both builds enable LTO and local ISR tables on CPU0 to meet the image budget.
+
+CPU0 owns peripherals and validates packed Sigrok samples. CPU1 runs from 5 KiB
+of SRAM and estimates RLE length on a private 256–4096 byte snapshot in a
+5 KiB mailbox. If busy or late, CPU0 computes locally without waiting. This
+fallback covers jobs, not a failure in the upstream boot handshake.
+
+On a test board follow the [HIL checklist](../testing/hil-functional-test-spec.md).
+Check CDC shell `amp` before and after packed multi-channel captures (state
+0 boot, 1 ready, 2 pending, 3 done). Use constant inputs to check `completed`,
+`used` and `late`. For in-place one-byte samples the encoder skips RLE and
+CPU1 if the first three values are not identical: the first run would overwrite
+unread input. Compare decoded samples, drops and throughput against single-core
+even when the counters do not advance.
+Exercise flash writes, OTA rollback and cold reboot before enabling by default.
 
 ## Nix Workflow
 
@@ -111,7 +135,7 @@ own authorization and the [functional test procedure](../testing/hil-functional-
 
 The firmware Web bundle is embedded as **standard gzip** produced by
 **Zopfli 1.0.3**. CMake locates a real `zopfli` executable and runs
-`apps/radxa_linkr_debugger/scripts/zopfli_compress.py` with `--i15`; the script
+`apps/radxa_linkr_debugger/scripts/zopfli_compress.py` with `--i30`; the script
 verifies that the stream is gzip with no optional headers and `mtime=0`,
 decompresses it back to the exact source bytes, and checks reproducibility.
 `generate_inc_file_for_target` only hex-encodes the already verified gzip

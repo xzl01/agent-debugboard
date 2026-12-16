@@ -272,6 +272,7 @@ static bool la_pin_is_safe(uint8_t pin)
 	return pin >= 7U && pin <= 20U;
 }
 
+#ifndef LINKR_DEBUGGER_LA_HOST_TEST
 static inline bool la_pin_is_pio_i2c_tap(uint8_t pin)
 {
 #if defined(DT_NODE_EXISTS)
@@ -292,6 +293,7 @@ static inline bool la_pin_is_pio_i2c_tap(uint8_t pin)
 	return false;
 #endif
 }
+#endif
 
 static bool la_is_packed_physical_plan_supported(
 	const struct linkr_debugger_la_config *config);
@@ -1117,6 +1119,29 @@ static bool la_stream_selected_pins_match(
 	return true;
 }
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+static void la_extract_contiguous_bytes(const uint8_t *src, uint8_t *dst,
+				       size_t len, uint8_t shift, uint8_t mask)
+{
+	uint32_t lanes = (uint32_t)mask * 0x01010101U;
+
+	/* Masking after the shift discards bits crossing byte boundaries. */
+	while (len >= sizeof(uint32_t)) {
+		uint32_t word;
+
+		memcpy(&word, src, sizeof(word));
+		word = (word >> shift) & lanes;
+		memcpy(dst, &word, sizeof(word));
+		src += sizeof(word);
+		dst += sizeof(word);
+		len -= sizeof(word);
+	}
+	for (size_t i = 0U; i < len; i++) {
+		dst[i] = (uint8_t)((src[i] >> shift) & mask);
+	}
+}
+#endif
+
 static int la_stream_sink_write_fast8_payload(
 	const struct linkr_debugger_la_packed_ring_plan *plan,
 	const uint32_t * const lane_words[],
@@ -1171,12 +1196,9 @@ static int la_stream_sink_write_fast8_payload(
 			memcpy(payload + first_len, ring, sample_count - first_len);
 		}
 	} else {
-		for (size_t i = 0U; i < first_len; i++) {
-			payload[i] = (uint8_t)((ring[ring_index + i] >> shift) & mask);
-		}
-		for (size_t i = first_len; i < sample_count; i++) {
-			payload[i] = (uint8_t)((ring[i - first_len] >> shift) & mask);
-		}
+		la_extract_contiguous_bytes(ring + ring_index, payload, first_len, shift, mask);
+		la_extract_contiguous_bytes(ring, payload + first_len, sample_count - first_len,
+					    shift, mask);
 	}
 #else
 	return -ENOTSUP;

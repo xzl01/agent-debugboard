@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
+#include "amp-memory.dtsi"
+
+/ {
+	cpu1-launcher {
+		compatible = "raspberrypi,pico-pcbs";
+		execution-memory = <&linkr_cpu1>;
+	};
+};

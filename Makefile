@@ -28,6 +28,7 @@ PICO2_TEST_BUILD_DIR := build/pico2_uart_swd_test
 help: ## Show this help
 	@echo "Radxa Linkr Debugger build targets (run inside nix-shell):"
 	@echo "  make firmware      full canonical firmware build (west + sysbuild)"
+	@echo "  make firmware AMP=1  experimental dual-M33 build (same output directory)"
 	@echo "  make pico2-test      Pico 2 bare board 2x UART bridge + CMSIS-DAP SWD test build"
 	@echo "  make workspace     update the west workspace to the pinned manifest (once)"
 	@echo "  make unit-tests    firmware host-model unit tests"
@@ -50,7 +51,7 @@ help: ## Show this help
 	@echo "  make clean         remove the build directory"
 
 firmware: ## Full canonical firmware build into $(BUILD_DIR)
-	$(NIX) "west build -p always -b $(BOARD) --sysbuild $(APP) -d $(BUILD_DIR)"
+	$(NIX) "west build -p always -b $(BOARD) --sysbuild $(APP) -d $(BUILD_DIR) $(if $(filter 1,$(AMP)),-- -DSB_CONFIG_LINKR_AMP=y)"
 
 pico2-uart-swd-test: ## Bare Pico 2 UART bridges + CMSIS-DAP SWD test firmware
 	$(NIX) "west build -p always -b $(PICO2_TEST_BOARD) $(PICO2_TEST_APP) -d $(PICO2_TEST_BUILD_DIR)"

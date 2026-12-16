@@ -8,6 +8,10 @@
 set -eu
 
 CC="${CC:-cc}"
+GC_SECTIONS=-Wl,--gc-sections
+if [ "$(uname -s)" = Darwin ]; then
+	GC_SECTIONS=-Wl,-dead_strip
+fi
 
 SCRIPT_DIR="$(dirname -- "$0")"
 ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
@@ -304,7 +308,7 @@ ${CC} -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_gpio_error.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_http_body.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_cursor.c" \
-	-Wl,--gc-sections \
+	"${GC_SECTIONS}" \
 	-o "${OUT}/linkr_debugger_http_net_test"
 
 "${OUT}/linkr_debugger_http_net_test"
@@ -382,7 +386,7 @@ ${CC} -std=c11 -Wall -Wextra -Werror -Wno-unused-function \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_logic_analyzer.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_sigrok_linkr.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_ws_slot_pool.c" \
-	-Wl,--gc-sections \
+	"${GC_SECTIONS}" \
 	-o "${OUT}/linkr_debugger_ws_slot_pool_test"
 
 "${OUT}/linkr_debugger_ws_slot_pool_test"
@@ -551,6 +555,14 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 
 "${OUT}/linkr_debugger_logic_analyzer_test"
 
+${CC} -std=c11 -Wall -Wextra -Werror -DLINKR_AMP_HOST_TEST \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_amp.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_amp.c" \
+	-o "${OUT}/linkr_debugger_amp_test"
+
+"${OUT}/linkr_debugger_amp_test"
+
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-DLINKR_DEBUGGER_CAPTURE_ARBITER_HOST_TEST \
 	-DLINKR_DEBUGGER_CAPTURE_ARENA_HOST_TEST \
@@ -589,7 +601,7 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_net_settings.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_webusb_url.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_webusb_url.c" \
-	-Wl,--gc-sections \
+	"${GC_SECTIONS}" \
 	-o "${OUT}/linkr_debugger_webusb_url_test"
 
 "${OUT}/linkr_debugger_webusb_url_test"
