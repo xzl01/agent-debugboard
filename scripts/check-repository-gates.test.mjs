@@ -131,8 +131,9 @@ async function optimizedMemoryContents() {
 {
   KEEP(*(.bss.pre_capture.sigrok_runtime))
   KEEP(*(.bss.pre_capture.ws_clients))
+  KEEP(*(.bss.pre_capture.sigrok_pool))
 } GROUP_NOLOAD_LINK_IN(RAMABLE_REGION, RAMABLE_REGION)
-ASSERT(SIZEOF(.bss.pre_capture) == 0xDA80, "pre-capture size")
+ASSERT(SIZEOF(.bss.pre_capture) == 0xDE84, "pre-capture size")
 ASSERT(__data_region_end <= 0x20010000, "pre-capture start")
 ASSERT(__bss_start == 0x20010000, "generic BSS start")
 ASSERT((__bss_start & 0x7fff) == 0, "generic BSS alignment")
@@ -900,13 +901,13 @@ test("rejects every firmware memory optimization contract regression", async (t)
     ["Sigrok pre-capture linker section", RAM_SECTIONS, ".bss.pre_capture.sigrok_runtime", ".bss.pre_capture.other"],
     ["WS pre-capture linker section", RAM_SECTIONS, ".bss.pre_capture.ws_clients", ".bss.pre_capture.other"],
     ["pre-capture no-load group", RAM_SECTIONS, "GROUP_NOLOAD_LINK_IN(RAMABLE_REGION, RAMABLE_REGION)", "GROUP_LINK_IN(RAMABLE_REGION)"],
-    ["pre-capture size assertion", RAM_SECTIONS, "ASSERT(SIZEOF(.bss.pre_capture) == 0xDA80", "ASSERT(SIZEOF(.bss.pre_capture) == 0xDA81"],
+    ["pre-capture size assertion", RAM_SECTIONS, "ASSERT(SIZEOF(.bss.pre_capture) == 0xDE84", "ASSERT(SIZEOF(.bss.pre_capture) == 0xDA81"],
     ["pre-capture start assertion", RAM_SECTIONS, "ASSERT(__data_region_end <= 0x20010000", "ASSERT(__data_region_end <= 0x2000ffff"],
     ["generic BSS start assertion", RAM_SECTIONS, "ASSERT(__bss_start == 0x20010000", "ASSERT(__bss_start == 0x20010001"],
     ["generic BSS alignment assertion", RAM_SECTIONS, "(__bss_start & 0x7fff)", "(__bss_start & 0x3fff)"],
     ["capture arena capacity", LOGIC_ANALYZER_DOC, "max(normal, burst)=144184 B", "max(normal, burst)=144183 B", true],
     ["power capture state slice", CAPTURE_ARENA_HEADER, "#define LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_BYTES 136U", "#define LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_BYTES 65672U"],
-    ["payload-only normal storage slice", CAPTURE_ARENA_HEADER, "#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 16480U", "#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 16624U"],
+    ["payload-only normal storage slice", CAPTURE_ARENA_HEADER, "#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 57640U", "#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 16624U"],
     ["capture arena alignment", CAPTURE_ARENA_HEADER, "#define LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN 32768U", "#define LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN 16384U"],
     ["capture arena alignment declaration", CAPTURE_ARENA_SOURCE, "__aligned(LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN)", ""],
     ["RX packet pool", PRJ_CONFIG, "CONFIG_NET_PKT_RX_COUNT=16", "CONFIG_NET_PKT_RX_COUNT=15"],
@@ -923,13 +924,13 @@ test("rejects every firmware memory optimization contract regression", async (t)
     ["WS send buffer", WS_SOURCE, "#define LINKR_DEBUGGER_WS_SEND_BUFFER_SIZE 6144", "#define LINKR_DEBUGGER_WS_SEND_BUFFER_SIZE 6143"],
     ["Sigrok ring", SIGROK_HEADER, "#define LINKR_DEBUGGER_SIGROK_LINKR_RING_BUFFER_BYTES 32768U", "#define LINKR_DEBUGGER_SIGROK_LINKR_RING_BUFFER_BYTES 32767U"],
     ["Sigrok stream queue depth", SIGROK_HEADER, "#define LINKR_DEBUGGER_SIGROK_LINKR_STREAM_QDEPTH_LIMIT 32U", "#define LINKR_DEBUGGER_SIGROK_LINKR_STREAM_QDEPTH_LIMIT 31U"],
-    ["Sigrok WS data slots", SIGROK_HEADER, "#define LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT 4U", "#define LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT 3U"],
+    ["Sigrok WS data slots", SIGROK_HEADER, "#define LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT 14U", "#define LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT 3U"],
     ["Sigrok WS data payload", SIGROK_HEADER, "LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_PAYLOAD_BYTES", "LINKR_DEBUGGER_SIGROK_LINKR_WS_OLD_PAYLOAD_BYTES"],
     ["Sigrok WS terminal slots", SIGROK_HEADER, "#define LINKR_DEBUGGER_SIGROK_LINKR_WS_TERMINAL_SLOT_COUNT 1U", "#define LINKR_DEBUGGER_SIGROK_LINKR_WS_TERMINAL_SLOT_COUNT 2U"],
     ["Sigrok raw burst slots", SIGROK_HEADER, "#define LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_SLOT_COUNT 12U", "#define LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_SLOT_COUNT 11U"],
     ["Sigrok raw burst queue budget", SIGROK_HEADER, "#define LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_QUEUE_MEMORY_LIMIT_BYTES 49152U", "#define LINKR_DEBUGGER_SIGROK_LINKR_RAW_BURST_QUEUE_MEMORY_LIMIT_BYTES 49151U"],
     ["Sigrok palette2 compression", SIGROK_HEADER, "LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_PACKED_PALETTE2 = 6", "LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_PACKED_PALETTE2 = 7"],
-    ["Sigrok TCP queue depth", SIGROK_SOURCE, "#define LINKR_DEBUGGER_SIGROK_LINKR_TCP_STREAM_QDEPTH_LIMIT 10U", "#define LINKR_DEBUGGER_SIGROK_LINKR_TCP_STREAM_QDEPTH_LIMIT 11U"],
+    ["Sigrok TCP control poll interval", SIGROK_SOURCE, "#define LINKR_DEBUGGER_SIGROK_LINKR_TCP_CONTROL_POLL_FRAMES 10U", "#define LINKR_DEBUGGER_SIGROK_LINKR_TCP_CONTROL_POLL_FRAMES 11U"],
     ["Sigrok pre-capture placement", SIGROK_SOURCE, "Z_GENERIC_SECTION(.bss.pre_capture.sigrok_runtime)", "__attribute__((section(\".bss.pre_capture.sigrok_runtime\")))"],
     ["Sigrok runtime size", SIGROK_SOURCE, "BUILD_ASSERT(sizeof(linkr_debugger_sigrok_linkr_runtime) == 27168U)", "BUILD_ASSERT(sizeof(linkr_debugger_sigrok_linkr_runtime) == 27167U)"],
     ["Sigrok runtime zeroing", SIGROK_SOURCE, "memset(&linkr_debugger_sigrok_linkr_runtime, 0,", ""],
@@ -937,6 +938,9 @@ test("rejects every firmware memory optimization contract regression", async (t)
     ["Sigrok client descriptor restore", SIGROK_SOURCE, "linkr_debugger_sigrok_linkr_runtime.client_fd = -1", "linkr_debugger_sigrok_linkr_runtime.client_fd = 0"],
     ["Sigrok sequence restore", SIGROK_SOURCE, "linkr_debugger_sigrok_linkr_runtime.next_sequence_id = 1U", "linkr_debugger_sigrok_linkr_runtime.next_sequence_id = 0U"],
     ["Sigrok server stack", SIGROK_SOURCE, "static K_THREAD_STACK_DEFINE(server_stack, 2048U)", "static K_THREAD_STACK_DEFINE(server_stack, 2049U)"],
+    ["shared pool linker placement", RAM_SECTIONS, ".bss.pre_capture.sigrok_pool", ".bss.pre_capture.other"],
+    ["shared pool placement", WS_SOURCE, "Z_GENERIC_SECTION(.bss.pre_capture.sigrok_pool)", "/* absent */"],
+    ["shared pool startup reset", WS_SOURCE, "memset(&sigrok_ws_stream_pool, 0, sizeof(sigrok_ws_stream_pool));", ""],
     ["WS pre-capture placement", WS_SOURCE, "Z_GENERIC_SECTION(.bss.pre_capture.ws_clients)", "__attribute__((section(\".bss.pre_capture.ws_clients\")))"],
     ["WS clients size", WS_SOURCE, "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28768U)", "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28767U)"],
     ["WS sidecar placement", WS_SOURCE, "linkr_debugger_ws_client_sidecars[LINKR_DEBUGGER_WS_SIDECAR_COUNT];", "linkr_debugger_ws_client_sidecars[LINKR_DEBUGGER_WS_SIDECAR_COUNT] Z_GENERIC_SECTION(.bss.pre_capture.ws_clients);"],

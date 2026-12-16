@@ -116,14 +116,14 @@ the firmware emits a terminal event and stops rather than silently continuing (l
 The packed ring reuses the 144184 B total backing allocation (sized to max(normal, burst)=144184 B); the WIDE11 144184 B hardware slice and the 43008 B WS telemetry ring share that allocation.
 
 The normal arena layout retains the 173-row ADC ring (43008 B slice), a 136 B
-host-stream power-capture state, and 16480 B of normal Sigrok WS payload storage.
-The 144 B normal pool control structure remains resident outside the arena:
+host-stream power-capture state, and 57640 B of shared Sigrok WS/TCP frame storage.
+The 1028 B ARM pool control structure occupies pre-capture alignment slack:
 locks, FIFO nodes and lease metadata must never alias DMA sample storage. Its
 existing lock atomically closes the allocation gate only when all normal leases,
 queued frames and sender-held frames are free. Client cleanup cannot reclaim a
 producer- or sender-held lease; restoration rebinds storage before reopening the
-gate and does not clear the resident lock. DATA and terminal slot capacities are
-unchanged. The resulting normal layout is 95464 B; burst still determines the
+gate and does not clear the resident lock. The normal layout is 136624 B,
+below the source canary at offset 140000; burst still determines the
 144184 B backing allocation. See the
 [capture architecture](capture-trigger-architecture.md#memory-resources).
 
@@ -382,9 +382,11 @@ Usable capacities are SINGLE 260096, FAST8 30720, and WIDE11 14336 samples. The 
 write-pointer skew remains diagnostic because joined RX FIFOs, partial autopush words, and
 in-flight DMA make the two snapshots non-atomic. The sticky PIO RXSTALL flag is cleared at arm
 and is the authoritative lane-stall signal; RXSTALL or ring overwrite terminates lossless-or-stop. A
-protocol-neutral LA sink feeds consumer work items through a pool of 4 DATA slots with
-4,096 payload bytes each plus 1 terminal slot. This replaces 8 x 2,048-byte slots while reducing
-the arena slice by 192 bytes. SINGLE uses 16,384-sample chunks represented by 2,048
+protocol-neutral LA sink feeds consumer work items through a shared SRAM pool of 14 full frames
+plus 1 terminal slot. Each normal producer reserves 4,113 contiguous bytes via first fit.
+Commit returns the unused suffix at four-byte alignment without moving live frames.
+A fresh pool holds 21 consecutive 2,577-byte frames or up to 31 short frames;
+fragmentation or producer-held reservations can reduce these counts. Nonterminal events use a DATA slot. SINGLE uses 16,384-sample chunks represented by 2,048
 chronological packed bytes, so each chunk still fits an existing WS slot. Aligned
 spans copy directly from the one-bit DMA ring; wrapped or non-byte-aligned spans
 use the extraction fallback. Exact FAST8 copies the DMA byte ring directly; exact WIDE11
@@ -399,8 +401,8 @@ when cross-sample N-bit packing is strictly smaller. Existing SINGLE streaming
 retains its chronological bit path. This reduces five-channel incompressible
 payloads by 37.5% without changing sample indices or chunk limits; it is not an
 USB throughput measurement. See the [wire codec contract](sigrok-linkr-v2.md#data-8--n-bytes).
-WS pre-encodes in the leased slot; TCP encodes in place
-and caps its dynamic queue at 10 DATA frames plus terminal reserve. Sink and transport threads
+WS and TCP encode in place in the leased slot. TCP checks for control traffic
+every 10 frames independently of pool capacity. Neither allocates frames from the heap. Sink and transport threads
 run at priority 8. Temporary slot exhaustion
 yields and retries without advancing the reader; true ring overwrite pressure
 retains the lossless-or-stop terminal behavior. When the writer is frozen on a terminal

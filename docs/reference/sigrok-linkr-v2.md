@@ -721,17 +721,17 @@ sticky PIO RXSTALL hardware flag or ring overwrite; the packed
 ring reuses the 144184 B total backing allocation (sized to max(normal, burst)=144184 B),
 and the WIDE11 144184 B hardware slice plus the 43008 B WS telemetry ring share that
 backing allocation
-- LA sink: protocol-neutral consumer with 4 DATA slots of 4,096 payload bytes each plus
-  1 terminal slot; total pool memory is 192 bytes smaller than the former 8 x 2,048-byte layout.
+- LA sink: protocol-neutral consumer with space for 14 full frames or up to 31 shorter frames,
+  plus 1 dedicated terminal slot. The 57,640-byte pool shares backing memory with burst DMA.
   Packed sink chunks are 4,096 samples for FAST8 and 2,048 samples for WIDE11. Exact full-width
   FAST8 copies the little-endian DMA byte ring with at most two memcpy operations; exact WIDE11
   combines the 8-bit and 3-bit lanes with running word counters. Sparse or reordered selections
   retain the generic decoder. SINGLE keeps 16,384-sample chunks whose 2,048 chronological packed
   bytes fit the same slot. WS pre-encodes in the leased slot and TCP encodes in place. One-value
   packed chunks use BIT_PACK_RLE; two-value chunks use PACKED_PALETTE2 when it beats RLE; other
-  data falls back to RLE or BIT_PACK. Consumer and transport threads run at priority 8. TCP limits
-  the dynamic queue to 10 DATA frames with a terminal reserve, preventing the 49,156-byte heap
-  from reaching the measured connection-stalling exhaustion point. Temporary backpressure yields
+  data falls back to RLE or BIT_PACK. Consumer and transport threads run at priority 8. TCP and WS share
+  the same allocation gate and pin frames until release, with no per-frame heap allocations.
+  TCP polls for control requests every 10 frames. Temporary backpressure yields
   and retries while samples remain safe in the hardware ring; PIO RXSTALL or real overwrite still
   terminates lossless-or-stop. The terminal-freeze policy stops trigger SM, sampler SM(s), and ring
   DMA before draining committed data.

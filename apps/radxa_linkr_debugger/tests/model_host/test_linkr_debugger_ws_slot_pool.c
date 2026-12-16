@@ -30,7 +30,7 @@
 	(LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES + LINKR_DEBUGGER_SIGROK_LINKR_EVENT_BYTES)
 #define LINKR_DEBUGGER_WS_SIGROK_BURST_DATA_SLOT_COUNT 2U
 #define LINKR_DEBUGGER_WS_SIGROK_BURST_SLOT_WAIT_MS 1000U
-#define LINKR_DEBUGGER_WS_SIGROK_QBYTES_LIMIT (36U * 1024U)
+#define LINKR_DEBUGGER_WS_SIGROK_QBYTES_LIMIT LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES
 #define SIGROK_WS_STREAM_PAYLOAD_OFFSET \
 	(LINKR_DEBUGGER_SIGROK_LINKR_HEADER_BYTES + LINKR_DEBUGGER_SIGROK_LINKR_DATA_META_BYTES)
 
@@ -235,11 +235,11 @@ static void assert_all_free(void)
 static void test_exact_capacity_and_resident_metadata(void)
 {
 	struct linkr_debugger_ws_client client = make_client(1U);
-	struct sigrok_ws_stream_queue_item *items[4];
+	struct sigrok_ws_stream_queue_item *items[LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_COUNT];
 	struct sigrok_ws_stream_queue_item *terminal;
 	uintptr_t base = (uintptr_t)linkr_debugger_capture_arena_base();
 
-	assert(sizeof(sigrok_ws_stream_storage) == 16480U);
+	assert(sizeof(sigrok_ws_stream_storage) == 57640U);
 	for (size_t i = 0U; i < ARRAY_SIZE(items); i++) {
 		items[i] = sigrok_ws_stream_slot_acquire(&client, false);
 		assert(items[i] != NULL);
@@ -253,7 +253,7 @@ static void test_exact_capacity_and_resident_metadata(void)
 	assert(sigrok_ws_stream_slot_acquire(&client, false) == NULL);
 	terminal = sigrok_ws_stream_slot_acquire(&client, true);
 	assert(terminal != NULL && terminal->capacity == 15U);
-	assert(terminal->data == (uint8_t *)base + 95448U);
+	assert(terminal->data == (uint8_t *)base + 136608U);
 	assert(sigrok_ws_stream_slot_acquire(&client, true) == NULL);
 	for (size_t i = 0U; i < ARRAY_SIZE(items); i++) {
 		sigrok_ws_stream_slot_release(items[i]);
@@ -267,6 +267,121 @@ static void test_exact_capacity_and_resident_metadata(void)
 		LINKR_DEBUGGER_CAPTURE_ARENA_BYTES);
 }
 
+static void test_shared_tcp_pool_and_terminal_reserve(void)
+{
+	struct linkr_debugger_ws_client ws = make_client(12U);
+	struct sigrok_linkr_stream_queue_item *frames[LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_COUNT];
+	struct sigrok_linkr_stream_queue_item *terminal;
+	struct k_fifo fifo = {0};
+
+	for (size_t i = 0; i < ARRAY_SIZE(frames); i++) {
+		frames[i] = linkr_sigrok_tcp_slot_acquire(false);
+		assert(frames[i] != NULL && !frames[i]->raw_burst_slot);
+		frames[i]->len = LINKR_DEBUGGER_WS_SIGROK_DATA_SLOT_BYTES;
+		memset(linkr_sigrok_tcp_slot_data(frames[i]), (int)i, frames[i]->len);
+		k_fifo_put(&fifo, frames[i]);
+	}
+	assert(linkr_sigrok_tcp_slot_acquire(false) == NULL);
+	assert(sigrok_ws_stream_slot_acquire(&ws, false) == NULL);
+	terminal = linkr_sigrok_tcp_slot_acquire(true);
+	assert(terminal != NULL && linkr_sigrok_tcp_slot_acquire(true) == NULL);
+	assert(sigrok_ws_stream_slot_acquire(&ws, true) == NULL);
+	memset(linkr_sigrok_tcp_slot_data(terminal), 0xee, 15U);
+	sigrok_ws_stream_reset_queue(&ws);
+	for (size_t i = 0; i < ARRAY_SIZE(frames); i++) {
+		struct sigrok_linkr_stream_queue_item *frame = k_fifo_get(&fifo, K_NO_WAIT);
+
+		assert(frame == frames[i] && frame->len == 4113U);
+		assert(!sigrok_ws_stream_pool_try_quiesce());
+		assert(linkr_sigrok_tcp_slot_data(frame)[0] == i);
+		assert(linkr_sigrok_tcp_slot_data(frame)[4112] == i);
+		linkr_sigrok_tcp_slot_release(frame);
+	}
+	assert(!sigrok_ws_stream_pool_try_quiesce());
+	linkr_sigrok_tcp_slot_release(terminal);
+	assert(sigrok_ws_stream_pool_try_quiesce());
+	assert(linkr_sigrok_tcp_slot_acquire(false) == NULL);
+	assert(linkr_sigrok_tcp_slot_acquire(true) == NULL);
+	sigrok_ws_stream_pool_reinitialize_after_arena_resume();
+	assert(linkr_debugger_capture_arena_canaries_ok());
+	assert_all_free();
+}
+
+static void test_fragmented_pool_reuses_only_contiguous_space(void)
+{
+	struct sigrok_linkr_stream_queue_item *frames[21];
+
+	for (size_t i = 0; i < ARRAY_SIZE(frames); i++) {
+		frames[i] = linkr_sigrok_tcp_slot_acquire(false);
+		assert(frames[i] != NULL);
+		frames[i]->len = 2577U;
+		memset(linkr_sigrok_tcp_slot_data(frames[i]), (int)i, frames[i]->len);
+		linkr_sigrok_tcp_slot_commit(frames[i]);
+	}
+	uint8_t *hole = linkr_sigrok_tcp_slot_data(frames[5]);
+	linkr_sigrok_tcp_slot_release(frames[5]);
+	linkr_sigrok_tcp_slot_release(frames[7]);
+	assert(linkr_sigrok_tcp_slot_acquire(false) == NULL);
+	linkr_sigrok_tcp_slot_release(frames[6]);
+	struct sigrok_linkr_stream_queue_item *held = linkr_sigrok_tcp_slot_acquire(false);
+	assert(held != NULL && linkr_sigrok_tcp_slot_data(held) == hole);
+	/* A partially written header must not trim the uncommitted reservation. */
+	held->len = 1U;
+	assert(linkr_sigrok_tcp_slot_acquire(false) == NULL);
+	memset(hole, 0xee, 4113U);
+	linkr_sigrok_tcp_slot_release(held);
+	for (size_t i = 0; i < ARRAY_SIZE(frames); i++) {
+		if (i < 5U || i > 7U) {
+			assert(linkr_sigrok_tcp_slot_data(frames[i])[0] == i);
+			assert(linkr_sigrok_tcp_slot_data(frames[i])[2576] == i);
+			linkr_sigrok_tcp_slot_release(frames[i]);
+		}
+	}
+	assert_all_free();
+}
+
+static void test_variable_frame_pool(void)
+{
+	struct sigrok_linkr_stream_queue_item *frames[31];
+	struct linkr_debugger_ws_client client = make_client(7U);
+
+	for (size_t n = 21U; n <= 31U; n += 10U) {
+		for (size_t i = 0; i < n; i++) {
+			frames[i] = linkr_sigrok_tcp_slot_acquire(false);
+			assert(frames[i] != NULL);
+			frames[i]->len = n == 21U ? 2577U : 49U + i;
+			memset(linkr_sigrok_tcp_slot_data(frames[i]), (int)i, 4113U);
+			linkr_sigrok_tcp_slot_commit(frames[i]);
+		}
+		assert(linkr_sigrok_tcp_slot_acquire(false) == NULL);
+		struct sigrok_linkr_stream_queue_item *terminal = linkr_sigrok_tcp_slot_acquire(true);
+		assert(terminal != NULL);
+		linkr_sigrok_tcp_slot_release(terminal);
+		for (size_t i = 0; i < n; i++) {
+			size_t j = (i * 2U) % n;
+			assert(linkr_sigrok_tcp_slot_data(frames[j])[frames[j]->len - 1U] == j);
+			linkr_sigrok_tcp_slot_release(frames[j]);
+		}
+		assert_all_free();
+	}
+
+	client.sigrok_session.state = LINKR_DEBUGGER_SIGROK_LINKR_SESSION_RUNNING;
+	client.sigrok_session.config.channel_mask = 0xffU;
+	for (size_t i = 0; i < ARRAY_SIZE(frames); i++) {
+		struct sigrok_ws_stream_queue_item *item = sigrok_ws_stream_slot_acquire(&client, false);
+		struct linkr_debugger_la_stream_sink_commit commit = {
+			.token = item, .sample_count = 1U, .bytes_per_sample = 1U, .payload_len = 1U,
+		};
+		assert(item != NULL);
+		*sigrok_ws_stream_payload(item) = (uint8_t)i;
+		assert(sigrok_ws_stream_sink_commit(&commit, &client) >= 0);
+		assert(item->capacity == 18U);
+	}
+	assert(!sigrok_ws_stream_pool_try_quiesce());
+	sigrok_ws_stream_pool_reset_client_queue(&client);
+	assert_all_free();
+}
+
 static void test_reset_keeps_producer_and_sender_leases_pinned(void)
 {
 	struct linkr_debugger_ws_client client = make_client(2U);
@@ -276,8 +391,8 @@ static void test_reset_keeps_producer_and_sender_leases_pinned(void)
 	uint32_t generation = client.sigrok_stream_generation;
 
 	assert(producer != NULL && sender != NULL && queued != NULL);
-	sender->len = 17U;
-	queued->len = 23U;
+	sender->frame.len = 17U;
+	queued->frame.len = 23U;
 	assert(sigrok_ws_stream_put_accounted_item(&client, sender));
 	assert(sigrok_ws_stream_put_accounted_item(&client, queued));
 	assert(atomic_get(&client.sigrok_stream_qbytes) == 40);
@@ -325,8 +440,8 @@ static void test_commit_transfers_lease_until_send_completion(void)
 	assert(!sigrok_ws_stream_pool_try_quiesce());
 	assert(sigrok_ws_stream_pop_accounted_item(&client) == item);
 	assert(!sigrok_ws_stream_pool_try_quiesce());
-	assert(sigrok_ws_stream_encode_item(item, encoded, sizeof(encoded)) == item->len);
-	assert(item->len == 18U && encoded[17] == 0x5aU);
+	assert(sigrok_ws_stream_encode_item(item, encoded, sizeof(encoded)) == item->frame.len);
+	assert(item->frame.len == 18U && encoded[17] == 0x5aU);
 	sigrok_ws_stream_free_accounted_item(&client, item);
 	assert_all_free();
 }
@@ -339,7 +454,7 @@ static void test_aborted_burst_queue_keeps_independent_metadata(void)
 	assert(ws_slot_test_burst_pool_begin(client.session_id, client.sigrok_stream_generation, 99U) == 0);
 	item = sigrok_ws_stream_slot_acquire(&client, false);
 	assert(item != NULL && item->burst_slot);
-	item->len = 21U;
+	item->frame.len = 21U;
 	assert(sigrok_ws_stream_put_accounted_item(&client, item));
 	ws_slot_test_burst_pool_abort(client.session_id, client.sigrok_stream_generation);
 	sigrok_ws_stream_reset_queue(&client);
@@ -407,7 +522,7 @@ static void test_borrowed_dma_payload_survives_other_client_cleanup(void)
 	assert(sigrok_ws_stream_slot_acquire(&other, true) == &sigrok_ws_stream_pool.terminal.item);
 	sigrok_ws_stream_slot_release(&sigrok_ws_stream_pool.terminal.item);
 	stale = sigrok_ws_stream_slot_acquire(&other, false);
-	assert(stale != NULL && stale->data == sigrok_ws_stream_storage.data[0].bytes);
+	assert(stale != NULL && stale->data == sigrok_ws_stream_storage.data);
 	assert(stale->capacity == 4113U && sigrok_ws_stream_slot_has_lease(&other, stale));
 	sigrok_ws_stream_slot_release(stale);
 	assert_all_free();
@@ -499,6 +614,9 @@ int main(void)
 	sigrok_ws_burst_pool_init();
 	linkr_debugger_capture_arena_init();
 	test_exact_capacity_and_resident_metadata();
+	test_shared_tcp_pool_and_terminal_reserve();
+	test_variable_frame_pool();
+	test_fragmented_pool_reuses_only_contiguous_space();
 	test_reset_keeps_producer_and_sender_leases_pinned();
 	test_commit_transfers_lease_until_send_completion();
 	test_aborted_burst_queue_keeps_independent_metadata();
