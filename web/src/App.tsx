@@ -25,15 +25,18 @@ import { useBoard } from "@/hooks/useBoard";
 import { usePersistentConfig } from "@/hooks/usePersistentConfig";
 import { StatusBar } from "./components/StatusBar";
 import { PowerCard } from "./components/PowerCard";
+import { PowerRailCatalogProvider } from "./components/PowerRailCatalog";
 import { SwitchCard } from "./components/SwitchCard";
 import { GpioCard } from "./components/GpioCard";
 import { WatchdogCard } from "./components/WatchdogCard";
+import { useVdd5vAction } from "./components/useVdd5vAction";
 import {
   SerialCard,
-  type SerialAutomationHandle,
   type SerialConnectionSummary,
 } from "./components/SerialCard";
 import { PowerAnalysisWorkspace } from "./components/PowerAnalysisWorkspace";
+import { NativeAdcCards } from "./components/NativeAdcCards";
+import { updatePdInputMeasurement, type PdInputMeasurement } from "@/lib/adc";
 import { TestAutomation } from "./components/TestAutomation";
 import { LogicAnalyzerCard } from "./components/LogicAnalyzerCard";
 import { ConfigurationWorkspace } from "./components/ConfigurationWorkspace";
@@ -42,6 +45,7 @@ import {
 } from "./components/WorkbenchStatusBar";
 import { Button } from "./components/ui";
 import { useI18n } from "@/lib/i18n";
+import { useJ4Serial } from "@/lib/j4SerialReact";
 import type { OtaStatus } from "@/lib/ota";
 import {
   createAutomationTaskLock,
@@ -88,6 +92,10 @@ function writeStoredHardwareSection(section: HardwareSectionId): void {
 // allow: SIZE_OK — one app-shell orchestrator owns workspace routing and shared status.
 export default function App() {
   const board = useBoard();
+  const [pdInputMeasurement, setPdInputMeasurement] = useState<PdInputMeasurement | null>(null);
+  useEffect(() => {
+    setPdInputMeasurement((previous) => updatePdInputMeasurement(previous, board.snapshot.adc, Date.now()));
+  }, [board.snapshot.adc]);
   const [ota, setOta] = useState<OtaStatus | null>(null);
   const persistentConfig = usePersistentConfig({
     connected: board.connected,
@@ -95,11 +103,16 @@ export default function App() {
     currentStateKey: board.persistentConfigCurrentStateKey,
   });
   const { t } = useI18n();
-  const serialAutomationRef = useRef<SerialAutomationHandle>(null);
+  const boardRuntime = board.snapshot.monitoring?.runtime;
+  const boardUptimeMs = boardRuntime?.available
+    ? typeof boardRuntime.uptime_ms === "number" ? boardRuntime.uptime_ms
+      : typeof boardRuntime.uptime_seconds === "number" ? boardRuntime.uptime_seconds * 1000 : null
+    : null;
+  const j4Serial = useJ4Serial({ available: board.connected && board.hasData, restarting: board.restarting, uptimeMs: boardUptimeMs });
+  const serialAutomationRef = useMemo(() => ({ current: j4Serial }), [j4Serial]);
   const [serialConnections, setSerialConnections] = useState<SerialConnectionSummary>({
-    uart0: false,
-    uart1: false,
-    bridgeActive: false,
+    j4: false,
+    state: "disconnected",
   });
   const [logicAnalyzerActive, setLogicAnalyzerActive] = useState(false);
   const automationTaskLockRef = useRef(createAutomationTaskLock());
@@ -119,6 +132,33 @@ export default function App() {
     release: releaseAutomation,
   }), [acquireAutomation, automationOwner, releaseAutomation]);
 
+  const vdd5vOutput = board.snapshot.powerOutputs.find((item) => item.name === "vdd_5v");
+  const vdd5vAction = useVdd5vAction({
+    available: board.connected && board.hasData && !board.powerStateStale && !board.loading &&
+      !board.restarting && vdd5vOutput?.controllable === true,
+    state: vdd5vOutput?.state === "on" || vdd5vOutput?.state === "off" ? vdd5vOutput.state : null,
+    updatedAt: board.powerUpdatedAt,
+    isLocked: () => automationTaskLockRef.current.owner() != null,
+    acquire: () => acquireAutomation("power"),
+    release: () => releaseAutomation("power"),
+    setPower: (on) => board.setPower("vdd_5v", on),
+  });
+  const setDrawerPower = (name: string, on: boolean) =>
+    name === "vdd_5v" ? vdd5vAction.set(on) : board.setPower(name, on);
+
+  const rebootDebugger = useCallback(async () => {
+    if (!acquireAutomation("reboot")) throw new Error(t("task.error.busy"));
+    try {
+      await board.rebootBoard();
+    } catch (error) {
+      releaseAutomation("reboot");
+      throw error;
+    }
+  }, [acquireAutomation, board.rebootBoard, releaseAutomation, t]);
+  useEffect(() => {
+    if (!board.restarting && automationOwner === "reboot") releaseAutomation("reboot");
+  }, [automationOwner, board.restarting, releaseAutomation]);
+
   const workspaceTabRefs = useRef<Record<WorkspaceTabId, HTMLButtonElement | null>>({
     terminal: null,
     powerAnalysis: null,
@@ -135,6 +175,7 @@ export default function App() {
   const hardwareDialogRef = useRef<HTMLDialogElement>(null);
   const hardwareDialogCloseRef = useRef<HTMLButtonElement>(null);
   const hardwareDialogOpenerRef = useRef<HTMLElement | null>(null);
+  const hardwareTabRefs = useRef<Record<HardwareSectionId, HTMLButtonElement | null>>({ power: null, io: null });
   const workspaceTabs = [
     { id: "terminal" as const, icon: Terminal, label: t("workspace.terminalTab") },
     {
@@ -330,12 +371,18 @@ export default function App() {
         <PowerCard
           outputs={board.snapshot.powerOutputs}
           readings={board.snapshot.adc}
-          onSet={board.setPower}
-          disabled={!board.connected || automationOwner != null}
-          stale={!board.connected}
+          pd={board.snapshot.pd}
+          pdInputUpdatedAt={pdInputMeasurement?.receivedAtMs ?? null}
+          onSet={setDrawerPower}
+          onSetPd={board.setPd}
+          vdd5vPending={vdd5vAction.pending}
+          vdd5vError={vdd5vAction.error}
+          disabled={!board.connected || board.loading || board.restarting || !board.hasData || automationOwner != null || vdd5vAction.pending}
+          stale={board.powerStateStale || !board.connected}
         />
       </div>
       <div className="grid min-w-0 gap-4">
+        <NativeAdcCards readings={board.snapshot.adc} stale={!board.connected} />
         <div id="hardware-control-routing" className="scroll-mt-14">
           <SwitchCard
             switches={board.snapshot.switches}
@@ -352,7 +399,7 @@ export default function App() {
       role="tabpanel"
       aria-labelledby="hardware-section-tab-io"
       data-testid="hardware-section-panel-io"
-      className="grid min-w-0 items-start gap-4 md:grid-cols-[minmax(0,1.2fr)_minmax(280px,0.8fr)]"
+      className="min-w-0 space-y-4"
     >
       <div
         data-testid="gpio-controls-anchor"
@@ -360,18 +407,20 @@ export default function App() {
       >
         <GpioCard
           gpios={board.snapshot.gpios}
+          physicalLayout={board.gpioPhysicalLayout}
+          layoutError={board.gpioLayoutError}
+          layoutLoading={board.gpioLayoutLoading}
           onSet={board.setGpio}
           disabled={!board.connected || automationOwner != null}
           stale={!board.connected}
         />
       </div>
-      <div className="min-w-0">
-        <WatchdogCard watchdog={board.snapshot.watchdog} />
-      </div>
+      <WatchdogCard watchdog={board.snapshot.watchdog} />
     </div>
   );
 
   return (
+    <PowerRailCatalogProvider outputs={board.snapshot.powerOutputs} readings={board.snapshot.adc}>
     <div className="min-h-full bg-bg text-ink">
       <StatusBar
         snapshot={board.snapshot}
@@ -385,7 +434,12 @@ export default function App() {
         onRefresh={board.refresh}
         ota={ota}
         logicAnalyzerActive={logicAnalyzerActive}
-        uartBridgeActive={serialConnections.bridgeActive}
+        onSetVdd5v={vdd5vAction.set}
+        powerBusy={vdd5vAction.pending}
+        powerError={vdd5vAction.error}
+        powerDisabled={automationOwner != null || board.restarting || !board.hasData}
+        powerStale={board.powerStateStale}
+        powerUpdatedAt={board.powerUpdatedAt}
       />
 
       <nav className="border-b border-line/80 bg-panel/95 md:sticky md:top-14 md:z-20 md:backdrop-blur-sm">
@@ -404,7 +458,15 @@ export default function App() {
         </div>
       </nav>
 
-      {!board.connected && (
+      {board.restarting && (
+        <div role="status" className="mx-auto max-w-[1440px] px-6 pt-4">
+          <div className="flex items-center gap-3 rounded-xl border border-brand/25 bg-brand/10 px-4 py-3 text-brand">
+            <Loader2 size={20} className="animate-spin" aria-hidden="true" />
+            <div><p className="text-sm font-medium">{t("reboot.restarting")}</p><p className="mt-0.5 text-xs leading-5">{t("reboot.wait")}</p></div>
+          </div>
+        </div>
+      )}
+      {!board.connected && !board.restarting && (
         <div className="mx-auto max-w-[1440px] px-6 pt-4">
           <div className="flex items-center gap-3 rounded-xl border border-danger/30 bg-danger/10 px-4 py-3">
             <ServerCrash size={20} className="text-danger" />
@@ -454,9 +516,7 @@ export default function App() {
                   className="min-h-0 min-w-0"
                 >
                   <SerialCard
-                    ref={serialAutomationRef}
-                    vinRoute={board.snapshot.switches.vin?.route}
-                    onSetVin={(route) => board.setSwitch("vin", route)}
+                    session={j4Serial}
                     onConnectionChange={setSerialConnections}
                   />
                 </div>
@@ -495,6 +555,7 @@ export default function App() {
                 >
                   <LogicAnalyzerCard
                     boardGpios={board.snapshot?.gpios}
+                    physicalLayout={board.gpioPhysicalLayout}
                     onActivityChange={setLogicAnalyzerActive}
                   />
                 </div>
@@ -526,6 +587,9 @@ export default function App() {
                     connected={board.connected}
                     persistentConfig={persistentConfig}
                     onEnterBootloader={board.enterBootloader}
+                    onReboot={rebootDebugger}
+                    restarting={board.restarting}
+                    restartTimedOut={board.restartTimedOut}
                     ota={ota}
                     setOta={setOta}
                     disabled={!board.connected || automationOwner != null}
@@ -582,12 +646,13 @@ export default function App() {
                 aria-label={t("test.hardware.sections")}
                 className="grid shrink-0 grid-cols-2 gap-1 border-b border-line/70 bg-panel px-3 py-2"
               >
-                {hardwareSections.map((section) => {
+                {hardwareSections.map((section, index) => {
                   const Icon = section.icon;
                   const selected = section.id === selectedHardwareSection;
                   return (
                     <button
                       key={section.id}
+                      ref={(node) => { hardwareTabRefs.current[section.id] = node; }}
                       id={`hardware-section-tab-${section.id}`}
                       type="button"
                       role="tab"
@@ -596,6 +661,15 @@ export default function App() {
                       tabIndex={selected ? 0 : -1}
                       data-testid={`hardware-section-tab-${section.id}`}
                       onClick={() => selectHardwareSection(section.id)}
+                      onKeyDown={(event) => {
+                        if (event.altKey || event.ctrlKey || event.metaKey) return;
+                        const nextIndex = getNextWorkspaceTabIndex(index, event.key, hardwareSections.length);
+                        if (nextIndex == null) return;
+                        event.preventDefault();
+                        const next = hardwareSections[nextIndex].id;
+                        selectHardwareSection(next);
+                        hardwareTabRefs.current[next]?.focus();
+                      }}
                       className={`flex min-h-10 items-center justify-center gap-2 rounded-lg px-3 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-brand/40 ${
                         selected
                           ? "bg-brand/10 text-brand ring-1 ring-inset ring-brand/15"
@@ -648,5 +722,6 @@ export default function App() {
         taskOwner={automationOwner}
       />
     </div>
+    </PowerRailCatalogProvider>
   );
 }

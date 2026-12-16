@@ -4,11 +4,19 @@
 
 Radxa Linkr Debugger 固件的详细构建流程、产物说明和 CI/release asset 参考。
 
+## Zephyr 基线
+
+`west.yml` 固定到 `f3fc249035296b87c75fa808b3abf78829fe9378`
+（2026-11-06 查询的 main，4.5.99 开发快照），不使用浮动分支；导入模块也须随该
+清单更新。本基线要求 CMake 3.28 以上和 Python 3.12 以上，Nix shell 提供
+Zephyr SDK 1.0.1。RP2350 target 以及应用 overlay/conf 文件名改用 `m33_0`；
+旧 `m33` 构建目录须经过 pristine 完整重建，不能直接沿用。
+
 ## Nix 工作流
 
 仓库提供的 `shell.nix` 包含 Zephyr SDK、cmake、ninja、dtc、gperf、pkg-config、
 udev、含 Zephyr 包的 Python、Node.js 22、Cargo、rustc、clippy、rustfmt、clang、lld、
-wasm-bindgen-cli、固定版本的启用 CH347 的 OpenOCD（`openocd-latest`）、
+wasm-bindgen-cli、Zopfli 1.0.3、固定版本的启用 CH347 的 OpenOCD（`openocd-latest`）、
 picotool 和 udisks2。Zephyr SDK 的安装路径由 shell hook 导出，交互式构建
 会自动获得 `gdb`、`objdump` 等 SDK 工具。
 
@@ -43,7 +51,7 @@ picotool 和 udisks2。Zephyr SDK 的安装路径由 shell hook 导出，交互�
 
 ```sh
 # 固件（canonical 目录，全量重建）
-nix-shell --run "west build -p always -b rpi_pico2/rp2350a/m33/mcuboot --sysbuild apps/radxa_linkr_debugger -d build/radxa_linkr_debugger"
+nix-shell --run "west build -p always -b rpi_pico2/rp2350a/m33_0/mcuboot --sysbuild apps/radxa_linkr_debugger -d build/radxa_linkr_debugger"
 
 # 固件 host-model 单元测试
 nix-shell --run "apps/radxa_linkr_debugger/tests/run_unit_tests.sh"
@@ -61,6 +69,47 @@ nix-shell --run "cd web && npm run build"
 
 west 工作区（`west init` / `west update`）只需一次性准备，
 `make workspace` 可将其刷新到清单锁定版本。
+
+## 本地验证入口
+
+`make check` 是本地可运行的 CI 子集，即使传入 `make -j` 也逐项串行且每项只跑一次：
+仓库门禁契约/检查器、持久化配置文档与 loopback 示例、版本同步、CLI fmt/clippy/tests、
+Host/Broker/MCP/tray fmt/clippy/locked 全 target tests、原生 decoder fmt/全 feature
+clippy/locked 全 target tests、固件 host-model tests、Web tests/production build。
+Web build 已生成 WASM decoder，本入口不再单独重复构建一遍 WASM。
+
+发布版 decoder WASM 移除可选的 `name` 段，以减少内嵌 Flash 占用，不改变执行段或 ABI。
+浏览器调试栈不再显示内部符号名；源码和原始 Cargo WASM 仍然保留。
+
+定向入口包括 `make gates`、`make persistent-configuration-docs`、
+`make version-check`、`make host-fmt host-clippy host-test` 和
+`make decoder-fmt decoder-clippy decoder-test`；原有 `cli-*`、`unit-tests`、
+`web-test`、`web` 仍可使用。Host 所需 GTK/AppIndicator/udev 原生依赖由项目
+Nix shell 提供。
+持久化文档入口会先 fetch 锁定的 CLI 依赖；测试自身用 `--locked --offline`
+构建并只请求 loopback。直接运行 `node --test` 前需单独准备这些依赖。
+
+`make check` 不运行 firmware sysbuild、Nix 打包、跨平台桌面归档/安装检查或 HIL，
+不能替代完整 reusable CI workflow。需要固件时单独运行 `make firmware`，或用
+`make all` 先做一次 canonical firmware build 再运行本地子集；`make all` 在 `-j`
+下也串行这两个阶段。不要同时启动第二个 firmware build，或对共享产物另起一个
+Web generator。HIL 需单独授权并遵循[功能测试规范](../testing/hil-functional-test-spec.md)。
+
+## 内嵌 Web 压缩与资源门禁
+
+固件 Web bundle 以 **Zopfli 1.0.3** 生成的**标准 gzip**嵌入。CMake 查找真实
+`zopfli` 可执行文件，并用 `--i15` 调用
+`apps/radxa_linkr_debugger/scripts/zopfli_compress.py`；脚本校验 gzip 无
+optional header 且 `mtime=0`，解压必须逐字节等于源文件，并检查重复压缩可复现。
+`generate_inc_file_for_target` 只对已验证的 gzip 字节做 hex 编码，禁止再次用
+别的 codec 压缩。不要给这条内嵌路径增加 Brotli 或其它 content encoding。
+
+Canonical build 保留硬资源门禁：至少 **8 KiB Flash** 和 **32 KiB RAM** 空闲。
+ROM/RAM linker assertion 分别要求 `_flash_used <= 0xCBFD8`（843736 字节中保留
+8192）和 `_image_ram_size <= 0x7A000`（532480 字节中保留 32768）。超过任一门禁
+的 build 必须失败，不能静默吃掉 reserve。`zopfli` 必须存在于 build shell 和
+CI；干净固件构建需要 Node.js 22、npm、Rust `wasm32-unknown-unknown` target、
+`wasm-bindgen-cli 0.2.121` 和 Zopfli 1.0.3。
 
 ## Nix 包边界
 
@@ -141,7 +190,7 @@ OpenOCD 工作流与复位注意事项见 `docs/user/openocd.zh-CN.md`。
    `1.0.1` 验证过。
 
 4. 需要单独安装 Node.js 22、npm、Rust toolchain、`wasm32-unknown-unknown`
-   target 和 `wasm-bindgen-cli 0.2.121` — 这些不包含在 Zephyr requirements
+   target、`wasm-bindgen-cli 0.2.121` 和 Zopfli 1.0.3 — 这些不包含在 Zephyr requirements
    文件中。
 
 5. 构建：

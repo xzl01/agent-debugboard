@@ -1,9 +1,9 @@
+use super::controls::{control_items, ControlItem};
+use super::gpio_fixture::X1_2_STATUS_JSON;
 use super::model::TuiModel;
 use super::render::render_ui;
 use crate::client::DEFAULT_BASE_URL;
-use crate::ws_status::{
-    TuiStatusGpio, TuiStatusPowerOutput, TuiStatusSwitchInfo, WsStatusSnapshot,
-};
+use crate::ws_status::WsStatusSnapshot;
 use anyhow::{anyhow, Result};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 const WIDTH: u16 = 80;
 const HEIGHT: u16 = 24;
-const POWER_NAMES: [&str; 4] = ["12v_out", "5v_out", "20v_out", "vdd_5v"];
-const SWITCH_NAMES: [&str; 4] = ["sd", "tf_wp", "usb", "vin"];
-const GPIO_COUNT: u32 = 13;
+const SWITCH_NAMES: [&str; 2] = ["sd", "tf_wp"];
 const CONTROLS_SEGMENTS: [&str; 7] = [
     "q quit",
     "Tab/Shift+Tab page",
@@ -26,60 +24,38 @@ const CONTROLS_SEGMENTS: [&str; 7] = [
     "PgUp/PgDn Move",
 ];
 
-fn gpio_name(index: u32) -> String {
-    format!("GP{}", 7 + index)
-}
-
 fn object_names() -> Vec<String> {
-    let mut names: Vec<String> = POWER_NAMES.iter().map(|name| name.to_string()).collect();
+    let snapshot: WsStatusSnapshot = serde_json::from_str(X1_2_STATUS_JSON).unwrap();
+    let mut names: Vec<String> = snapshot
+        .power_outputs
+        .iter()
+        .map(|output| output.name.clone())
+        .collect();
     names.extend(SWITCH_NAMES.iter().map(|name| name.to_string()));
-    names.extend((0..GPIO_COUNT).map(gpio_name));
+    names.push("Reboot".to_string());
+    names.extend(
+        snapshot
+            .gpios
+            .into_iter()
+            .map(|gpio| gpio.layout_label.unwrap_or(gpio.name)),
+    );
     names
 }
 
 fn fixture_model() -> TuiModel {
-    let mut snapshot = WsStatusSnapshot::default();
-    for (index, name) in POWER_NAMES.iter().enumerate() {
-        snapshot.power_outputs.push(TuiStatusPowerOutput {
-            name: name.to_string(),
-            state: if index % 2 == 0 { "on" } else { "off" }.to_string(),
-            value: (index % 2 == 0) as i32,
-        });
-    }
-    let switch_routes: [(&str, &str, [&str; 2]); 4] = [
-        ("sd", "target", ["target", "usb-reader"]),
-        ("tf_wp", "writable", ["writable", "protected"]),
-        ("usb", "pc", ["pc", "target"]),
-        ("vin", "3.3v", ["3.3v", "1.8v"]),
-    ];
-    for (name, route, routes) in switch_routes {
-        snapshot.switches.insert(
-            name.to_string(),
-            TuiStatusSwitchInfo {
-                route: route.to_string(),
-                routes: routes.iter().map(|route| route.to_string()).collect(),
-                requires_confirm: name == "vin",
-            },
-        );
-    }
-    for index in 0..GPIO_COUNT {
-        snapshot.gpios.push(TuiStatusGpio {
-            name: gpio_name(index),
-            pin: 7 + index,
-            value: Some((index % 3 == 0) as i32),
-            direction: if index < 4 { "output" } else { "input" }.to_string(),
-            note: format!("J16_PIN{}", index + 1),
-            ..Default::default()
-        });
+    let mut snapshot: WsStatusSnapshot = serde_json::from_str(X1_2_STATUS_JSON).unwrap();
+    for (index, output) in snapshot.power_outputs.iter_mut().enumerate() {
+        output.state = if index % 2 == 0 { "on" } else { "off" }.to_string();
+        output.value = (index % 2 == 0) as i32;
     }
     let mut model = TuiModel::new(DEFAULT_BASE_URL.to_string(), Duration::from_secs(2));
     model.apply_status_snapshot(snapshot);
     if let Some(state) = model.switches.get_mut("sd") {
         state.desired_route = "usb-reader".to_string();
     }
-    if let Some(state) = model.switches.get_mut("usb") {
-        state.desired_route = "target".to_string();
-        state.pending_route = Some("target".to_string());
+    if let Some(state) = model.switches.get_mut("tf_wp") {
+        state.desired_route = "protected".to_string();
+        state.pending_route = Some("protected".to_string());
         state.pending_until = Some(Instant::now() + Duration::from_secs(2));
         state.route_intent_active = true;
     }
@@ -87,6 +63,8 @@ fn fixture_model() -> TuiModel {
 }
 
 fn draw(model: &mut TuiModel, width: u16, height: u16) -> Result<Buffer> {
+    model.width = width as usize;
+    model.height = height as usize;
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend)?;
     terminal.draw(|frame| render_ui(frame, model))?;
@@ -164,7 +142,8 @@ fn object_rows_are_dense_without_separator_rows() -> Result<()> {
     let names = object_names();
     let first =
         find_row(&buffer, "12v_out").ok_or_else(|| anyhow!("first power object row is missing"))?;
-    for y in first..buffer.area.height - 1 {
+    // Five power + two switch + Reboot + eight projected GPIO rows.
+    for y in first..first + 16 {
         let row = row_text(&buffer, y);
         assert!(
             names.iter().any(|name| row.contains(name)),
@@ -177,7 +156,7 @@ fn object_rows_are_dense_without_separator_rows() -> Result<()> {
 #[test]
 fn visible_object_rows_meet_canonical_budgets() -> Result<()> {
     let names = object_names();
-    for (width, height, minimum) in [(80u16, 24u16, 14usize), (120, 32, 21)] {
+    for (width, height) in [(80u16, 24u16), (120, 32)] {
         let mut model = fixture_model();
         let buffer = draw(&mut model, width, height)?;
         let count = (0..buffer.area.height)
@@ -186,30 +165,56 @@ fn visible_object_rows_meet_canonical_budgets() -> Result<()> {
                 names.iter().any(|name| row.contains(name))
             })
             .count();
-        assert!(
-            count >= minimum,
-            "expected at least {minimum} visible object rows at {width}x{height}, found {count}"
+        assert_eq!(
+            count, 16,
+            "eleven GPIOs form eight visual rows at {width}x{height}"
         );
+        assert_eq!(control_items(&model).len(), 19);
+        assert_eq!(model.power_names.len(), 5);
+        assert!(find_row(&buffer, "5v_usb_hub").is_some());
+        assert_eq!(
+            model
+                .switches
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            SWITCH_NAMES
+        );
+        assert_eq!(model.gpio_names.len(), 11);
+        for pin in ["GP5", "GP6"] {
+            assert!(
+                find_row(&buffer, pin).is_some(),
+                "missing direct GPIO {pin}"
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
-fn selected_row_background_spans_the_full_terminal_width() -> Result<()> {
+fn selected_single_gpio_row_background_spans_only_its_left_half() -> Result<()> {
     let mut model = fixture_model();
-    model.control_idx = POWER_NAMES.len() + SWITCH_NAMES.len();
+    model.control_idx = control_items(&model)
+        .iter()
+        .position(|item| item == &ControlItem::Gpio("GP7".to_string()))
+        .unwrap();
     let buffer = draw(&mut model, WIDTH, HEIGHT)?;
-    let row = find_row(&buffer, "GP7").ok_or_else(|| anyhow!("selected GP7 row is missing"))?;
-    for x in 0..buffer.area.width {
+    let row =
+        find_row(&buffer, "MASKROM").ok_or_else(|| anyhow!("selected MASKROM row is missing"))?;
+    for x in 0..buffer.area.width / 2 {
         let cell = &buffer[(x, row)];
         assert_eq!(
             cell.bg,
             Color::White,
-            "selected row must paint the White selection background across x=0..{}; \
+            "selected cell must paint the White selection background across x=0..{}; \
              x={x} has {:?}",
-            buffer.area.width - 1,
+            buffer.area.width / 2 - 1,
             cell.bg
         );
+    }
+    for x in buffer.area.width / 2..buffer.area.width {
+        assert_ne!(buffer[(x, row)].bg, Color::White);
+        assert!(model.hit_map.controls.at(x, row).is_none());
     }
     Ok(())
 }
@@ -217,21 +222,24 @@ fn selected_row_background_spans_the_full_terminal_width() -> Result<()> {
 #[test]
 fn unfocused_gpio_low_cell_has_no_white_background() -> Result<()> {
     let mut model = fixture_model();
-    model.control_idx = POWER_NAMES.len() + SWITCH_NAMES.len();
+    model.control_idx = control_items(&model)
+        .iter()
+        .position(|item| item == &ControlItem::Gpio("GP7".to_string()))
+        .unwrap();
     let buffer = draw(&mut model, WIDTH, HEIGHT)?;
-    let row = find_row(&buffer, "GP8").ok_or_else(|| anyhow!("GP8 row is missing"))?;
+    let row = find_row(&buffer, "GP13").ok_or_else(|| anyhow!("GP13 row is missing"))?;
     let white_cells = (0..buffer.area.width)
         .filter(|x| buffer[(*x, row)].bg == Color::White)
         .count();
     assert_eq!(
         white_cells, 0,
-        "an unfocused GPIO LOW row must not use a White background; \
+        "an unfocused GP13 LOW row must not use a White background; \
          the legacy low tone collides with the selection background"
     );
     let marker_cell = (0..buffer.area.width)
         .map(|x| &buffer[(x, row)])
-        .find(|cell| cell.symbol() == "○")
-        .ok_or_else(|| anyhow!("GP8 LOW marker cell is missing on row {row}"))?;
+        .find(|cell| cell.symbol() == "◌")
+        .ok_or_else(|| anyhow!("GP13 input LOW marker cell is missing on row {row}"))?;
     assert_eq!(
         marker_cell.fg,
         Color::DarkGray,

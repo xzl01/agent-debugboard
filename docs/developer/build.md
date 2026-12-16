@@ -5,11 +5,22 @@
 Detailed build workflows, artifact descriptions, and CI/release asset
 reference for the Radxa Linkr Debugger firmware.
 
+## Zephyr baseline
+
+`west.yml` pins Zephyr `f3fc249035296b87c75fa808b3abf78829fe9378`
+(4.5.99 development snapshot, main as queried on 2026-11-06), not a floating
+branch. Update the imported modules with that manifest. This baseline requires
+CMake 3.28 or newer and Python 3.12 or newer; the Nix shell provides Zephyr SDK
+1.0.1. RP2350 targets now use `m33_0`, including the application overlay and
+configuration filenames; do not reuse the old `m33` build directory without a
+pristine rebuild.
+
 ## Nix Workflow
 
 The repo provides a `shell.nix` with the Zephyr SDK, cmake, ninja, dtc, gperf,
 pkg-config, udev, Python with Zephyr packages, Node.js 22, Cargo, rustc, clippy,
-rustfmt, clang, lld, wasm-bindgen-cli, the pinned CH347-enabled OpenOCD
+rustfmt, clang, lld, wasm-bindgen-cli, Zopfli 1.0.3, the pinned CH347-enabled
+OpenOCD
 (`openocd-latest`), picotool, and udisks2. The Zephyr SDK install path is
 exported by the shell hook, so interactive builds pick up `gdb`, `objdump`,
 and the rest of the SDK toolchain automatically.
@@ -46,7 +57,7 @@ the repository root with a single `nix-shell --run "..."`:
 
 ```sh
 # Firmware (canonical directory, full rebuild)
-nix-shell --run "west build -p always -b rpi_pico2/rp2350a/m33/mcuboot --sysbuild apps/radxa_linkr_debugger -d build/radxa_linkr_debugger"
+nix-shell --run "west build -p always -b rpi_pico2/rp2350a/m33_0/mcuboot --sysbuild apps/radxa_linkr_debugger -d build/radxa_linkr_debugger"
 
 # Firmware host-model unit tests
 nix-shell --run "apps/radxa_linkr_debugger/tests/run_unit_tests.sh"
@@ -65,13 +76,64 @@ nix-shell --run "cd web && npm run build"
 The west workspace (`west init` / `west update`) is a one-time prerequisite;
 `make workspace` refreshes it to the pinned manifest.
 
+## Local Validation Entry Points
+
+Run `make check` for the local CI subset. It runs each lane once, sequentially
+even with `make -j`: repository gate contracts/checkers, persistent-configuration
+docs and loopback examples, version synchronization, CLI fmt/clippy/tests,
+Host/Broker/MCP/tray fmt/clippy/locked all-target tests, native decoder
+fmt/all-feature clippy/locked all-target tests, firmware host-model tests, and
+Web tests/production build. The Web build already generates the WASM decoder;
+there is no second standalone WASM build in this entry.
+
+Production decoder WASM omits the optional `name` section to reduce embedded
+flash use without changing executable sections or the ABI. Browser debug stacks
+lose internal symbol names; source and the raw Cargo WASM remain available.
+
+Focused entries are `make gates`, `make persistent-configuration-docs`,
+`make version-check`, `make host-fmt host-clippy host-test`, and
+`make decoder-fmt decoder-clippy decoder-test`. The existing `cli-*`,
+`unit-tests`, `web-test`, and `web` entries remain available. Use the project
+Nix shell for the Host native GTK/AppIndicator/udev dependencies.
+The persistent-docs entry fetches locked CLI dependencies before the tests;
+the tests themselves build with `--locked --offline` and execute only loopback
+requests. For direct `node --test` use, prepare those dependencies separately.
+
+`make check` does not run firmware sysbuild, Nix packaging, cross-platform
+desktop/archive/install checks, or HIL, and is not the complete reusable CI
+workflow. Run `make firmware` separately when required, or `make all` for one
+canonical firmware build followed by the local subset. `make all` serializes
+these phases even under `-j`; do not start a second firmware build or another
+Web generator in parallel against the shared build outputs. HIL requires its
+own authorization and the [functional test procedure](../testing/hil-functional-test-spec.md).
+
+## Embedded Web Compression And Resource Gates
+
+The firmware Web bundle is embedded as **standard gzip** produced by
+**Zopfli 1.0.3**. CMake locates a real `zopfli` executable and runs
+`apps/radxa_linkr_debugger/scripts/zopfli_compress.py` with `--i15`; the script
+verifies that the stream is gzip with no optional headers and `mtime=0`,
+decompresses it back to the exact source bytes, and checks reproducibility.
+`generate_inc_file_for_target` only hex-encodes the already verified gzip
+bytes; it must not compress again with a different codec. Do not add Brotli or
+another content encoding to this embedded path.
+
+The canonical link keeps hard resource gates: at least **8 KiB Flash** and
+**32 KiB RAM** must remain free. The ROM/RAM linker assertions enforce
+`_flash_used <= 0xCBFD8` (8192 bytes free of 843736) and
+`_image_ram_size <= 0x7A000` (32768 bytes free of 532480). A build that
+exceeds either gate fails instead of silently consuming the reserve.
+`zopfli` must be available in the build shell and CI; a clean firmware build
+requires Node.js 22, npm, the Rust `wasm32-unknown-unknown` target,
+`wasm-bindgen-cli 0.2.121`, and Zopfli 1.0.3.
+
 ## Nix Package Boundary
 
 The flake exposes two user-facing packages and one development overlay:
 
 | Package | What it is | Source of truth |
 |---|---|---|
-| `radxa-linkr-debuggerctl` | One Rust binary plus a relative symlink `rdb -> radxa-linkr-debuggerctl` | `nix/package.nix`, exported via `nix/overlay.nix` and `flake.nix` |
+| `radxa-linkr-debuggerctl` | CLI/TUI with the relative `rdb` symlink, Host/Tray, Web assets, desktop files, and the Linux WebUSB udev rule | `nix/package.nix`, exported via `nix/overlay.nix` and `flake.nix` |
 | `openocd-latest` | A pinned CH347-enabled OpenOCD build (upstream commit `da3920b0a52dc2d394afb222c688dac7e57acc1b`); executable name is `openocd` | `nix/openocd-latest.nix`, exported via `nix/overlay.nix` and `flake.nix` |
 | `overlays.default` | Adds both packages to a Nixpkgs import | `nix/overlay.nix` |
 
@@ -125,6 +187,15 @@ pattern:
 
 See `docs/user/openocd.md` for the OpenOCD workflow and reset caveats.
 
+On NixOS, also add `pkgs.radxa-linkr-debuggerctl` to
+`services.udev.packages` in the system configuration to enable the packaged
+`70-linkr-webusb.rules`. Installing the package with `nix profile install` or
+entering `nix shell` does not activate system udev rules. The rule is installed
+from the single `packaging/udev/70-linkr-webusb.rules` source at the top-level
+package boundary; it is not a Rust dependency or a firmware boot default.
+See [Linux WebUSB permissions](../user/install.md#linux-webusb-permissions) for
+the active-seat access scope and reconnect requirement.
+
 ## Manual Workflow (Without Nix)
 
 1. Create a Python environment and install west:
@@ -148,7 +219,7 @@ See `docs/user/openocd.md` for the OpenOCD workflow and reset caveats.
    been verified with Zephyr SDK `1.0.1`.
 
 4. Install Node.js 22, npm, Rust toolchain, `wasm32-unknown-unknown` target,
-   and `wasm-bindgen-cli 0.2.121` separately — these are not covered by the
+   `wasm-bindgen-cli 0.2.121`, and Zopfli 1.0.3 separately — these are not covered by the
    Zephyr requirements files.
 
 5. Build:

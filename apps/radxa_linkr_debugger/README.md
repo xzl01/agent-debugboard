@@ -36,6 +36,11 @@ MCUboot plus application BOOTSEL flashing, and
 Flash the combined UF2 for initial install or recovery; it contains both the
 bootloader and the application and supports `picotool load -x`.
 
+Storage uses one repo-owned Settings NVS region below the 2 MiB physical flash
+boundary: `0x1B0000..0x1D0000` (128 KiB) holds the config snapshot and task-v2
+manifest/IR/source keys. Task-v2 has its own manifest and does not read the
+removed `linkr/task/tasks` Settings blob.
+
 Tests:
 
 ```sh
@@ -45,13 +50,15 @@ Tests:
 Schematics:
 
 ```text
-docs/hardware/radxa-linkr-debugger-schematic-x1.1.pdf  (RP2350A)
+docs/hardware/RA051_MB_X1.2.pdf  (RP2354A, RP2350A-compatible)
 ```
 
-The USB interface enumerates as a composite USB device. The board exposes its
-HTTP control API on the USB NCM interface at `http://172.29.203.1` by
-default. Normal host-side use should prefer the released
-`radxa-linkr-debuggerctl` CLI; direct `curl` is mainly for raw HTTP/API checks.
+The USB interface enumerates as a composite USB device. On first boot the
+firmware derives and persists a unique locally administered MAC and a private
+IPv4 `/30` from the RP2350 chip ID; the board is `.1` of the host NCM `/30`; the CDC ACM
+`ip` command prints the URL. Normal host-side use
+should prefer the released `radxa-linkr-debuggerctl` CLI; direct `curl` is
+mainly for raw HTTP/API checks.
 A USB CDC ACM serial port is also kept available for Zephyr cmdline access and
 BOOTSEL fallback.
 
@@ -87,18 +94,25 @@ git build id remains the reliable identity. The boot log also emits
 `firmware build id ...` after the controller is ready, so the image can be
 identified without opening the shell.
 
-The same HTTP service exposes the embedded production Web UI at
-`http://172.29.203.1/`. A clean firmware build requires Node.js 22, npm,
-the Rust toolchain, the `wasm32-unknown-unknown` target, and
-`wasm-bindgen-cli 0.2.121`; CMake builds the Vite application, verifies its fixed asset set, and
-stores the gzip-compressed resources in flash. The embedded logic decoder is served at the
+The same HTTP service exposes the embedded production Web UI at the per-board
+URL printed by `ip`. A clean firmware build requires Node.js 22, npm,
+the Rust toolchain, the `wasm32-unknown-unknown` target,
+`wasm-bindgen-cli 0.2.121`, and Zopfli 1.0.3; CMake builds the Vite application,
+verifies its fixed asset set, and embeds every asset as standard gzip produced
+by Zopfli with `mtime=0`. The helper verifies exact decompression and
+reproducible bytes; `file2hex` only encodes the verified stream. Brotli is not
+used. The embedded logic decoder is served at the
 stable browser URLs `/assets/decoder/logic-decoder.js` and
 `/assets/decoder/logic-decoder_bg.wasm`, with `application/wasm` MIME for the
 WASM binary. The project-owned Rust/WASM decoder supports UART, I2C, and SPI
 protocols only; it is not a libsigrokdecode Python plugin compatibility layer.
 
-The board also runs a DHCPv4 server on the NCM link so the host can acquire a
-compatible address automatically.
+The canonical link enforces at least 8 KiB Flash and 32 KiB RAM free
+(`_flash_used <= 0xCCFD8`, `_image_ram_size <= 0x7A000`); a crossing build
+fails.
+
+The board also runs a DHCPv4 server on the NCM link so the host acquires
+`network + 2` from that persisted `/30` automatically.
 
 For long-lived telemetry and bidirectional control, create a live session over
 HTTP first and connect to the returned dedicated WebSocket URL under
@@ -119,41 +133,63 @@ persists the waveform from ADC telemetry. Only one trigger owner is allowed at
 a time. See
 [the power analyzer protocol](../../docs/reference/power-analyzer.md).
 
+### Task-v2 Storage
+
+Task persistence is a four-slot `task-v2` store in the shared 128 KiB Settings
+NVS partition. Each board task may carry exact canonical `linkr-test.v1` source
+(<=4000 bytes) and standalone `linkr-task.v1` IR (<=4000 bytes); the full-set
+IR is also <=4000 bytes. The manifest owns a UUID, uint64 revision, catalog
+fingerprint, active source/IR banks, and SHA-256 digests. Mutations write
+inactive banks, read them back, verify digests, and commit the manifest as the
+only linearization point.
+
+The HTTP surface is metadata `GET /api/v1/tasks`, raw
+`GET /api/v1/tasks/ir`, per-slot
+`GET /api/v1/tasks/slots/{0..3}/source`, and JSON
+`POST /api/v1/tasks/mutations` (schema/action/expected_revision/
+catalog_fingerprint plus action-scoped `id`, `source_base64`, `ir_base64`;
+body at most 12288 bytes). Mutations carry expected revision/catalog and
+actions upsert/delete/clear/full-IR import.
+Upsert source is optional; omitting it makes the slot IR-only and clears any
+old source. Full import retains a source only for an unchanged task-IR digest.
+There is no task blob upload or per-ID write/delete route. See [the HTTP task contract](../../docs/user/api.md#tasks-firmware-catalog-and-task-v2-storage).
+
 ### ADC Telemetry
 
-The firmware exposes four ADC descriptors in a fixed order on both
+The firmware exposes eight ADC descriptors in a fixed order on both
 `GET /api/v1/adc/read` and the live WebSocket telemetry frames
 (`topic="adc"` for both single and batch frames):
 
-- `5v_out`, `12v_out`, `20v_out`: `kind="current"`, signed integer
-  microamps. `power_enabled` carries the live state of the matching
-  `power/<name>` output.
-- `adc3`: `kind="voltage"`, signed integer microvolts on GP29
-  (`ADC3`). Nominal range 0..3,300,000 µV (0..3.3 V) with no probe
-  scaling or host-side calibration.
+- `5v_out`, `12v_out`, `20v_out`, `vdd_5v`: `kind="current"`, signed integer
+  microamps from four INA226 devices. `power_enabled` carries the live state of
+  the matching `power/<name>` output.
+- `adc0`: `kind="voltage"`, `role="pd_input"`. The canonical scalar is
+  source-side DC20V reconstructed by firmware from the Device Tree R46/R47
+  divider (`115/15`) in 64-bit arithmetic. `raw` and `mv` remain ADC-pad
+  diagnostics.
+- `adc1`, `adc2`, `adc3`: `kind="voltage"`, `role="native"`, signed integer
+  microvolts of the ADC pad. ADC3/GP29 owns the pin, so GP29 is input-only.
 
-The HTTP read path stays rich and emits the diagnostic chain (`raw`,
-`mv`, `current_ua`, `sensor_value`); for `adc3`, clients reconstruct
-signed microvolts from `sensor_value`. HTTP does not emit `voltage_uv`
-or `value`. The live WebSocket emits a compact shape: per reading only
-`name`, `signal`, `kind`, `unit`, `value` (signed integer in `unit`),
-and (current only) `power_enabled`.
-There is no dual-emission shim on the WS path; clients that build on
-the previous verbose WebSocket shape must update. Host clients must
-not apply any ADC calibration table or zero-point correction on
-either path.
+The HTTP read path stays rich and emits the diagnostic chain (`raw`, `mv`,
+`current_ua`, `sensor_value`) plus `role` on voltage readings. For ADC0,
+`sensor_value` is source-side; for ADC1-3 it is pad voltage. HTTP does not emit
+`voltage_uv` or `value`. The live WebSocket emits a compact shape: per reading
+`name`, `signal`, `kind`, `unit`, `role`, `value` (signed integer in `unit`),
+and (current only) `power_enabled`/`current_ua`/voltage-valid fields. The batch
+frame declares channels once (kind, unit, role per channel) and then carries
+`values: i32[]` positionally aligned with channels, one scalar per channel per
+sample. `power_enabled_mask` is an unsigned 8-bit field whose bits map to
+current channels only; the voltage channels do not carry a power state.
 
-The batch frame declares channels once (kind, unit per channel) and
-then carries `values: i32[]` positionally aligned with channels, one
-scalar per channel per sample. `power_enabled_mask` is an unsigned 8-bit
-field whose bits map to current channels only (kind="current"); the
-voltage channel does not carry a power state. See the authoritative
-contract in [docs/reference/adc-telemetry.md](../../docs/reference/adc-telemetry.md).
+Host clients must not apply any ADC calibration table, zero-point correction,
+or `115/15` conversion on either path. ADC0's uncalibrated accuracy is
+approximately 2%. See the authoritative contract in
+[docs/reference/adc-telemetry.md](../../docs/reference/adc-telemetry.md).
 
-`adc read adc3` is a thin convenience path used by the host CLI and
-Web UI to surface the new voltage reading. The `GET /api/v1/adc/read`
-HTTP path remains the rich read; the WebSocket path remains the
-compact telemetry.
+`adc read adc0` returns the source-side canonical value plus pad diagnostics;
+`adc read adc1`/`adc2`/`adc3` return native pad values. The `GET /api/v1/adc/read`
+HTTP path remains the rich read; the WebSocket path remains the compact
+telemetry.
 
 ### GP29 ADC3 Ownership
 
@@ -177,6 +213,30 @@ Persistence behaviour for saved snapshots:
 
 Old wording that lists GP29 alongside `GP10`-`GP20` as a freely
 drivable safe GPIO is replaced by this contract.
+### Restart And BOOTSEL
+
+A normal restart and ROM BOOTSEL are separate firmware paths:
+
+- `reboot` / `POST /api/v1/reboot` performs a normal cold restart 250 ms after
+  the response. The action itself never requests ROM BOOTSEL; holding the
+  physical button across that reset is a separate ROM behavior.
+- `bootloader` / `POST /api/v1/bootloader` is the explicit ROM BOOTSEL path.
+  Only the combined `radxa-linkr-debugger-rp2350.uf2` may be flashed there.
+
+A rail not restored by a saved v1 configuration snapshot returns to its
+`regulator-boot-off` default on a cold restart. `vdd_5v` is an independent
+output and does not follow any switch route. Re-apply rail and PD state after
+the board returns.
+
+The physical BOOTSEL button is polled by a firmware thread. While firmware is
+running, holding it for 3 seconds and releasing it requests a normal cold
+restart, not ROM BOOTSEL. A short press does nothing, and holding it without
+releasing does not reset. Holding it during power-on or reset is sampled by the
+RP2350 ROM and enters ROM BOOTSEL. A completely wedged core cannot run the
+button thread; the hardware watchdog remains the fallback for that failure mode.
+A normal watchdog reset enters ROM BOOTSEL through the recovery marker; when the
+OTA test marker is present, MCUboot rollback handles the reset instead.
+
 When HTTP/WS is unavailable but the CDC ACM shell still works, the local shell
 command below enters the current MCU's ROM BOOTSEL path used by the HTTP API:
 
@@ -195,22 +255,18 @@ workflow.
 Raw HTTP checks for firmware/API debugging:
 
 ```sh
-curl -fsS http://172.29.203.1/api/v1/status
-curl -fsS http://172.29.203.1/api/v1/power
+curl -fsS $BOARD_URL/api/v1/status
+curl -fsS $BOARD_URL/api/v1/power
 curl -fsS -X PUT -H 'Content-Type: application/json' \
   --data '{"state":"on"}' \
-  http://172.29.203.1/api/v1/power/12v_out
-curl -fsS http://172.29.203.1/api/v1/adc/read?channel=5v_out
-curl -fsS http://172.29.203.1/api/v1/watchdog
-curl -fsS http://172.29.203.1/api/v1/switch
-curl -fsS http://172.29.203.1/api/v1/switch/tf_wp   # returns writable or protected
+  $BOARD_URL/api/v1/power/12v_out
+curl -fsS $BOARD_URL/api/v1/adc/read?channel=5v_out
+curl -fsS $BOARD_URL/api/v1/watchdog
+curl -fsS $BOARD_URL/api/v1/switch
+curl -fsS $BOARD_URL/api/v1/switch/tf_wp   # returns writable or protected
 curl -fsS -X PUT -H 'Content-Type: application/json' \
   --data '{"route":"writable"}' \
-  http://172.29.203.1/api/v1/switch/tf_wp   # safe default (switch off)
-curl -fsS http://172.29.203.1/api/v1/switch/vin   # returns 1.8v or 3.3v
-curl -fsS -X PUT -H 'Content-Type: application/json' \
-  --data '{"route":"3.3v"}' \
-  http://172.29.203.1/api/v1/switch/vin   # safe default
+  $BOARD_URL/api/v1/switch/tf_wp   # safe default (switch off)
 ```
 
 ## Persistent Configuration
@@ -229,7 +285,9 @@ subsystem initializes only the `linkr/config/snapshot` key, validates the
 record through the bounded v1 codec, and reports its state through the
 config service. The snapshot header is exactly 12 bytes; byte 4 version 1 is
 the only accepted version and byte 7 zero is the only accepted restore
-padding. The codec returns `unsupported_version` for any version byte other
+padding. The maximum encoded snapshot is 88 bytes (12-byte header plus 19
+four-byte entries). The catalog is exactly 19 items: 6 power outputs, 2
+switches, and 11 GPIO entries. The codec returns `unsupported_version` for any version byte other
 than 1; a v1 header with a nonzero byte 7 is rejected as `invalid_snapshot`.
 A version byte other than 1 is never replayed, migrated, or auto-cleared. The config service
 runs after `linkr_debugger_control_init()` succeeds and before HTTP init,
@@ -244,7 +302,8 @@ and is idempotent.
 
 ### HTTP Contract
 
-Three endpoints under `http://172.29.203.1` form the authoritative contract.
+Three endpoints under `$BOARD_URL` form the authoritative contract. Set
+`BOARD_URL` from the `ip` command output before running these examples.
 The full request and response shapes are defined by the firmware, and every
 client enumerates item identities from the firmware rather than embedding
 them locally.
@@ -269,12 +328,12 @@ The save `snapshot.version` is `1` for every successful new Save (safe or
 confirmed-dangerous). Successful
 `clear` adds `noop`, `snapshot`, and numeric `pending`.
 
-Dangerous classification is firmware-owned and applies to `power=on`, every
-USB route value, `VIN=1.8v`, and any GPIO entry with the output direction
-bit set. A Save that includes any dangerous ID without `confirm:true`
-is rejected with `confirmation_required` and lists the offending IDs in
-`dangerous_items`. `confirmation_items` belongs to a successful save
-response. A partial save stops at the first failed item and reports the
+Dangerous classification is firmware-owned and applies to `power=on` and any
+GPIO entry with the output direction bit set. A Save that includes any
+dangerous ID without `confirm:true` is rejected with `confirmation_required`
+and lists the offending IDs in `dangerous_items`. `confirmation_items`
+belongs to a successful save response. A partial save stops at the first
+failed item and reports the
 applied set and the still-pending set. Stable error codes: `invalid_json`,
 `empty_selection`, `unknown_item`, `duplicate_item`, `confirmation_required`,
 `item_unavailable`, `no_snapshot`, `busy`, `body_too_large`,
@@ -299,18 +358,17 @@ later Save or `config clear` replaces the snapshot. Ordinary control
 setters are volatile; only an explicit `config save` writes the snapshot,
 and there is no auto-persist path on top of normal control operations.
 
-Save and boot restore share this exact replay order so coupled final state
-is preserved:
+Save and boot restore share this exact ten-stage replay order:
 
 1. saved GPIO inputs (direction `input`)
 2. `switch sd`
 3. `switch tf_wp`
-4. `switch usb`
-5. `power vdd_5v`
-6. `power 12v_out`
-7. `power 5v_out`
-8. `power 20v_out`
-9. `switch vin`
+4. `power vdd_5v`
+5. `power 5v_usb_hub`
+6. `power 5v_otg`
+7. `power 12v_out`
+8. `power 5v_out`
+9. `power 20v_out`
 10. saved GPIO outputs (direction `output`)
 
 Replay stops at the first hardware failure, leaves earlier effects reported
@@ -318,10 +376,9 @@ as applied, and keeps the failed plus remaining entries pending. There is
 no rollback, no re-attempt, and no partial hardware write after the stop;
 retrying means repeating the confirmed Save, which re-captures live values
 and replays them through the same order. A failed Save still persists the
-snapshot, so the next boot replays it again. A USB route change is applied
-before any explicit `vdd_5v` override so the coupled rail matches the
-route; omitting `vdd_5v` from the snapshot preserves the route-driven side
-effect.
+snapshot, so the next boot replays it again. `vdd_5v` is independent; no
+route operation implicitly changes it. `5v_usb_hub` is a child of `vdd_5v`
+and is replayed after its parent.
 
 ### CDC ACM Commands
 
@@ -370,7 +427,8 @@ The primary result or error line precedes `confirmation_id`, `applied_id`,
 result, and `config show` proves only `available`, `reason`, `saved_count`, and
 `pending_count`; HTTP GET proves item state.
 
-Existing CDC `bootloader`, `vin`, and `tf_wp` commands remain unchanged.
+The CDC `bootloader` and `tf_wp` commands remain available. x1.2 has no
+`switch vin` or CDC `vin` command.
 The CDC ACM `bootloader` shell command is the independent fallback when
 HTTP/WS is unavailable.
 
@@ -401,7 +459,7 @@ already supports:
 - `DELETE /api/v1/config` and CDC `config clear` delete the stored
   snapshot but never change live hardware.
 
-A stored v1 snapshot, including power-on, USB routes, `VIN=1.8v`, and GPIO
+A stored v1 snapshot, including power-on, switch routes, and GPIO
 `output` entries, is replayed in full on every normal boot once it survives
 the recovery path intact. A new Save after recovery writes a fresh v1
 header; a stored blob whose version byte is not 1 is never replayed,
@@ -428,7 +486,7 @@ Raw MCUboot OTA API (RP2350 only; SHA256 only, no signature/authentication/secur
 
 ```sh
 # Check OTA state
-curl -fsS http://172.29.203.1/api/v1/ota
+curl -fsS $BOARD_URL/api/v1/ota
 
 # Upload MCUboot-format application binary
 curl -fsS -X POST \
@@ -436,13 +494,13 @@ curl -fsS -X POST \
   -H 'X-Linkr-Ota-Size: <byte_size>' \
   -H 'X-Linkr-Ota-Sha256: <hex_sha256>' \
   --data-binary @/path/to/firmware.bin \
-  http://172.29.203.1/api/v1/ota/upload
+  $BOARD_URL/api/v1/ota/upload
 
 # Request test boot of verified image
-curl -fsS -X POST http://172.29.203.1/api/v1/ota/test
+curl -fsS -X POST $BOARD_URL/api/v1/ota/test
 
 # Manually confirm the running image
-curl -fsS -X POST http://172.29.203.1/api/v1/ota/confirm
+curl -fsS -X POST $BOARD_URL/api/v1/ota/confirm
 ```
 
 `GET /api/v1/ota` returns the OTA state machine state, expected/written/max byte
@@ -459,25 +517,23 @@ the release asset `radxa-linkr-debugger-rp2350-ota.bin`.
 
 Captive portal discovery: the firmware runs a DHCPv4 server that assigns the
 host a local NCM address without advertising a default router or DNS server, so
-connecting the debugger cannot take over the host's Internet route. It sends
-DHCP option 114 (Captive Portal URI) with value
-`http://172.29.203.1/captive-portal/api`. A single HTTP service bound to the
-NCM-local `172.29.203.1` address on port 80 routes by URL
-path (`/`, `/assets/*`, `/api/v1/*`,
-`/api/v1/ws/*`, `/captive-portal/api`, and legacy detection probes). It answers
-GET `/captive-portal/api` with `application/captive+json` and a JSON body
-carrying the portal URL; all other GET paths not matching the routed paths
-return HTTP 302 redirecting to `http://172.29.203.1/`. OS auto-open is best-effort;
-results vary by OS version and network configuration. Users can always open
-`http://172.29.203.1/` directly or use curl/CLI.
+connecting the debugger cannot take over the host's Internet route. DHCP option
+114 (Captive Portal URI) is built at runtime from the current server address
+and the `/generate_204` path. A single HTTP service listens on port 80 and is reached at the board `.1` address
+on port 80 routes by URL path (`/`, `/assets/*`, `/api/v1/*`, `/api/v1/ws/*`,
+`/captive-portal/api`, `/generate_204`, and legacy detection probes). It answers
+GET `/captive-portal/api` and `/generate_204` with `application/captive+json`
+and a JSON body carrying the current portal URL; other unmatched GET paths
+return HTTP 302 redirecting to that URL. OS auto-open is best-effort; results
+vary by OS version and network configuration. Users can always open the URL
+printed by `ip` directly or use curl/CLI.
 
 The pinned Zephyr HTTP/1 server short-circuits dynamic-resource `HEAD` requests
 before the application callback and returns a default headers-only HTTP 200.
 Use `GET` when validating captive portal behavior.
 
-VIN defaults to 3.3V at boot. G3-only VIN 1.8V switching is documented in the
-expert gated section below; it requires target voltage compatibility confirmation
-and physical measurement setup before use.
+x1.2 has no selectable VIN 1.8V/3.3V route; see the
+[hardware reference](../../docs/reference/hardware-x1.2.md).
 
 `GET /api/v1/status` includes `board_monitoring`, and WebSocket
 `snapshot/status` messages include the same object. The categories are
@@ -531,13 +587,13 @@ HTTP API (available only in the HIL build):
 
 ```sh
 # Read availability and arm state
-curl -fsS http://172.29.203.1/api/v1/watchdog/fault
+curl -fsS $BOARD_URL/api/v1/watchdog/fault
 
 # Arm after /api/v1/ota/test has booted and the retained test marker is present
-curl --fail-with-body -sS -X POST http://172.29.203.1/api/v1/watchdog/fault
+curl --fail-with-body -sS -X POST $BOARD_URL/api/v1/watchdog/fault
 
 # Cancel before the deadline
-curl --fail-with-body -sS -X DELETE http://172.29.203.1/api/v1/watchdog/fault
+curl --fail-with-body -sS -X DELETE $BOARD_URL/api/v1/watchdog/fault
 ```
 
 如果 hook 已处于 armed 状态，重复 `POST` 返回 HTTP 409 和
@@ -583,7 +639,7 @@ radxa-linkr-debuggerctl adc read -v 5v_out
 radxa-linkr-debuggerctl power set 12v_out on
 radxa-linkr-debuggerctl power set 20v_out on
 radxa-linkr-debuggerctl switch route sd usb-reader
-radxa-linkr-debuggerctl switch get vin   # returns 1.8v/3.3v
+radxa-linkr-debuggerctl switch get tf_wp
 radxa-linkr-debuggerctl watchdog status
 ```
 
@@ -599,12 +655,12 @@ cargo run --manifest-path cmd-ng/Cargo.toml -- adc read -v 5v_out
 cargo run --manifest-path cmd-ng/Cargo.toml -- power set 12v_out on
 cargo run --manifest-path cmd-ng/Cargo.toml -- power set 20v_out on
 cargo run --manifest-path cmd-ng/Cargo.toml -- switch route sd usb-reader
-cargo run --manifest-path cmd-ng/Cargo.toml -- switch get vin
+cargo run --manifest-path cmd-ng/Cargo.toml -- switch get tf_wp
 cargo run --manifest-path cmd-ng/Cargo.toml -- watchdog status
 ```
 
-The released Rust CLI and direct `curl` HTTP requests both use the same endpoint
-`http://172.29.203.1`.
+The released Rust CLI and direct `curl` HTTP requests both use the same
+per-board endpoint (host NCM `/30` address minus one).
 
 **Logic Analyzer Backend**: The sigrok binary protocol runs over WebSocket
 (`/api/v1/live-sessions` → `/api/v1/ws/<slot>`) and raw-TCP port 5556; the two
@@ -619,9 +675,9 @@ or 3 (RUNNING for NONE), then EVENT armed (rising/falling/either only), then EVE
 triggered, then DATA, then EVENT stopped.
 
 All modes use the common packed arena. WIDE11 is the current dual-lane
-implementation: its 144184 B hardware burst slice overlays the 148856 B total
-backing allocation, which is also shared with the 30720 B WebSocket telemetry
-ring. The allocation is sized to `max(normal, burst)=148856 B`; WIDE11 does not
+implementation: its 144184 B hardware burst slice overlays the 144184 B total
+backing allocation, which is also shared with the 43008 B WebSocket telemetry
+ring. The allocation is sized to `max(normal, burst)=144184 B`; WIDE11 does not
 extend it, and WIDE12 is historical only. GP29 is excluded from WIDE11 because
 it is owned by ADC3 and input-only; see [GP29 ADC3 ownership](#gp29-adc3-ownership).
 See the
@@ -645,87 +701,41 @@ target debug connector. The RP2350 firmware does not act as a debug probe.
 Power-output naming intentionally distinguishes controllable 5V outputs from
 `5V_FIN`. The firmware does not control `5V_FIN`.
 
-Current schematic mapping (G3 / RP2350A):
+Current schematic mapping (x1.2 / RP2354A):
 
 - `12v_out`: `GP02_12V_EN` (GPIO 2)
-- `5v_out`: `GP05_5V_EN` (GPIO 0)
-- `vdd_5v`: `GP09_5V_WS_EN` (GPIO 1, follows USB mux route)
-- `20v_out`: `GP10_20V_EN` (GPIO 3)
+- `5v_out`: `GP0_5V_EN` (GPIO 0)
+- `vdd_5v`: `GP01_5V_WS_EN` (GPIO 1, independent output)
+- `5v_usb_hub`: `GPIO24_USB_CRL` (GPIO 24, child of `vdd_5v`, boot-off, no INA226 monitor)
+- `20v_out`: `GP03_20V_EN` (GPIO 3)
 - TF/SD route switch: `GP06_TF_SW` (GPIO 4)
-- USB hub mux switch: `GP03_USB3_HUB` (GPIO 5)
-- CH347 1.8 V VIN supply enable: `1V8_EN` (GPIO 6, internal to `switch vin`)
 - TF write-protect: `TF_WP` (GPIO 22, `switch tf_wp`; defaults to `writable` at boot)
-- CH347 VIO voltage select: `VIO_SEL` (GPIO 23, `switch vin`)
-- Test point: `TP15` (GPIO 24)
-- Status LED: `LED_BLUE` (GPIO 25)
+- Status LED: `LED_BLUE` (GPIO 25, active-high)
 
-G3 GPIO25 operates as a watchdog heartbeat LED, active-low, blinking at roughly
+GPIO25 operates as a watchdog heartbeat LED, active-high, blinking at roughly
 1 Hz. The cycle advances only after a successful hardware watchdog feed. Skipped
 or failed feeds reset it to the inactive state while firmware owns the GPIO. This
 behavior is driven through Device Tree chosen properties and the existing watchdog
 supervisor, not through a Zephyr `CONFIG_LED` or built-in heartbeat driver.
 
 - GPIO aliases: `CON_MAS` (GP7), `CON_REST` (GP8), `CON_USER` (GP9)
-- J16 GPIO: `GP10`-`GP20`
-- J16 ADC3 / GPIO: `GP29` (ADC3, input-only while ADC3-owned; see
+- Safe GPIO: `GP5`-`GP9`, `GP12`-`GP16`, plus input-only `GP29`
+- J4 UART1: TX `GP10`, RX `GP11`; LA temporarily owns captured pins
+- CH224A PD strap: `GP19`, high-impedance input without pulls
+- J8 PIO I2C: SCL `GP20`, SDA `GP21`; LA samples GP20 read-only
+- ADC3 / GPIO: `GP29` (ADC3, input-only while ADC3-owned; see
   [GP29 ADC3 ownership](#gp29-adc3-ownership))
-- ADC current monitor inputs: `S_C_5V` (ADC0), `S_C_12V` (ADC1), `S_C_20V` (ADC2)
+- Current monitors: four INA226 devices for `5v_out`, `12v_out`, `20v_out`, `vdd_5v`; `5v_usb_hub` has no INA226 monitor.
 
-VIN defaults to 3.3V at boot. GPIO1 VDD_5V is coupled to the USB mux route
-(`pc` on, `target` off) and boots off under the default `target` route, while
-its GPIO6 VDD_1V8 child rail stays always on in the G3 Device Tree model. The
-selectable CH347 VIO level is modeled as a standard `regulator-gpio` regulator
-with exact 1.8V and 3.3V states, and firmware selects it through the Zephyr
-regulator API.
+GPIO1 VDD_5V is an independent power output controlled as `vdd_5v` across the
+raw API, host CLI/TUI, and Web UI. It boots off and is not coupled to any
+switch route. x1.2 has no VDD_1V8 child rail or selectable CH347 VIO regulator.
 
-GPIO1 VDD_5V is exposed as the `vdd_5v` power output across the raw API, host
-CLI/TUI, and Web UI. It powers the USB hub domain and follows the `switch usb`
-route (`pc` on, `target` off); manual `power set` is honored between route
-changes and re-imposed on the next route change. Turning it off also cuts the
-GPIO6 VDD_1V8 child rail used for CH347 1.8 V VIN.
+GPIO24 controls `5v_usb_hub`, a child rail of `vdd_5v`. It boots off and has no
+INA226 monitor. Enabling `5v_usb_hub` enables `vdd_5v` first when needed;
+disabling `vdd_5v` also disables `5v_usb_hub`; enabling `vdd_5v` alone does not
+enable `5v_usb_hub`.
 
-G3 ADC current monitor inputs use an INA139 with a 10 mOhm shunt and a
-50 kOhm output load. The Rust CLI and `curl` both report the
+x1.2 INA226 current monitors use 10 mOhm shunts. The Rust CLI and `curl` both report the
 firmware's raw current-monitor chain directly; no host-side ADC calibration
 tables or zero-point correction are applied.
-
-## Expert: G3 VIN 1.8V Switching
-
-VIN 1.8V switching applies to the supported G3 (RP2350A) hardware. This
-operation is side-effectful and requires confirmed target voltage compatibility
-and physical measurement setup before use.
-
-Prerequisites before any 1.8V switch:
-
-1. Confirm your target device's VIO supports 1.8V signaling.
-2. Connect a voltmeter or oscilloscope to the target VIO pin.
-3. Acknowledge that incorrect voltage will likely damage the target.
-
-To inspect current VIN state:
-
-```sh
-curl -fsS http://172.29.203.1/api/v1/switch/vin
-radxa-linkr-debuggerctl switch get vin
-```
-
-To switch to 1.8V (G3 only), confirm target compatibility first, then:
-
-```sh
-radxa-linkr-debuggerctl switch route vin 1.8v --confirm
-# Then immediately measure target VIO pin — expect ~1.8V
-```
-
-To restore safe 3.3V:
-
-```sh
-radxa-linkr-debuggerctl switch route vin 3.3v --confirm
-# Then immediately measure target VIO pin — expect ~3.3V
-```
-
-CDC ACM shell equivalent:
-
-```text
-linkr-debugger:~$ vin get
-linkr-debugger:~$ vin set 1.8v
-linkr-debugger:~$ vin set 3.3v
-```

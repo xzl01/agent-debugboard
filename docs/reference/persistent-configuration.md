@@ -6,10 +6,12 @@ the firmware remember selected power, switch, and safe-GPIO values across
 boots, restore them on startup, and save plus apply them in one operation
 through the HTTP, WebSocket, CDC ACM, and embedded Web surfaces.
 
-The default device URL is `http://172.29.203.1`. The feature is owned by the
-firmware: the host CLI/TUI, Web UI, and CDC ACM shell only render and forward
-state. They do not derive confirmation policy, hold profiles, or keep their own
-copy of saved values.
+Each board derives and persists a unique USB-NCM MAC and private `/30` on first
+boot. The board is `.1` of the host NCM `/30`; the CDC shell `ip` command also
+prints the URL. See [`network.md`](network.md) for the identity model and the
+HTTP, shell, and CLI surfaces. The feature is owned by the firmware: the host CLI/TUI, Web UI, and
+CDC ACM shell only render and forward state. They do not derive confirmation
+policy, hold profiles, or keep their own copy of saved values.
 
 ## Scope And Non-Goals
 
@@ -17,7 +19,7 @@ The persistent-configuration feature is in scope:
 
 - One explicit snapshot of selected power, switch, and safe-GPIO values
   stored on the board under `linkr/config/snapshot`.
-- A four-endpoint HTTP API on the same composite USB NCM interface that
+- A three-endpoint HTTP API on the same composite USB NCM interface that
   already carries `/api/v1/status` and `/api/v1/power`.
 - A compact status summary carried inside the existing WebSocket
   `snapshot/status` message.
@@ -88,7 +90,7 @@ The snapshot reuses the existing on-board NVS `storage_partition`. This feature
 does not introduce a `storage_partition` Device Tree node, partition overlay,
 or `chosen` override. Board Kconfig enables `CONFIG_SETTINGS`,
 `CONFIG_SETTINGS_NVS`, `CONFIG_NVS`, and `CONFIG_NVS_DATA_CRC`.
-`CONFIG_SETTINGS_NVS_SECTOR_COUNT=8` reserves eight NVS sectors for Settings
+`CONFIG_SETTINGS_NVS_SECTOR_COUNT=32` reserves 32 NVS sectors for Settings
 under that existing partition.
 
 The Zephyr Settings+NVS backend sits on top of `storage_partition`. The
@@ -102,10 +104,14 @@ bytes; byte 4 version 1 is the only accepted version and byte 7 zero is the
 only accepted restore padding. The header also carries the magic `LRCF`,
 the entry size, the entry count, and the total encoded size. Each entry is
 four bytes: domain, item id, value, and a padding byte. The maximum encoded
-size is 104 bytes for the 12-byte header and 23 entries of 4 bytes each.
-The catalog is exactly 23 items: 4 power outputs, 4 switches, and 15 safe
-GPIOs (`gpio/GP7` through `gpio/GP20` plus `gpio/GP29`). There is exactly
-one wire definition, so no version dispatch exists anywhere in the service.
+size is 88 bytes for the 12-byte header and 19 entries of 4 bytes each.
+The catalog is exactly 19 items: 6 power outputs, 2 switches, and 11 safe GPIOs
+(`gpio/GP5`, `gpio/GP6`, `gpio/GP7` through `gpio/GP9`,
+`gpio/GP12` through `gpio/GP16`, plus `gpio/GP29`). The `5v_usb_hub` and
+`5v_otg` items are `vdd_5v` child branches. `GP20` is PIO I2C SCL and
+`GP21` is SDA on the J8 external connector; neither is part of the GPIO catalog.
+There is exactly one wire definition, so no version dispatch exists anywhere in
+the service.
 
 The codec rejects non-conforming headers as follows:
 
@@ -141,21 +147,33 @@ firmware does not auto-format, auto-erase, or auto-delete the snapshot.
 
 ## Firmware-Owned Catalog And Risk
 
-The catalog is owned by the firmware. The 23 items are exactly:
+The catalog is owned by the firmware. The 19 items are exactly:
 
-- Power: `power/12v_out`, `power/5v_out`, `power/vdd_5v`, `power/20v_out`.
-- Switch: `switch/sd` (target | usb-reader), `switch/usb` (pc | target),
-  `switch/tf_wp` (writable | protected), `switch/vin` (1.8v | 3.3v).
-- GPIO: `gpio/GP7` through `gpio/GP20` and `gpio/GP29`.
+- Power: `power/12v_out`, `power/5v_out`, `power/vdd_5v`, `power/20v_out`,
+  `power/5v_usb_hub`, `power/5v_otg`.
+- Switch: `switch/sd` (target | usb-reader), `switch/tf_wp` (writable |
+  protected). There is no `switch/usb` item.
+- GPIO: `gpio/GP5`, `gpio/GP6`, `gpio/GP7` through `gpio/GP9`, `gpio/GP12`
+  through `gpio/GP16`, plus input-only `gpio/GP29`. `GP20` (SCL) / `GP21` (SDA)
+  form the external J8 I2C bus, not GPIO items.
+
+`power/5v_usb_hub` and `power/5v_otg` are normal saved power items with their
+own `on`/`off` values. Neither is a measurement item or has an ADC descriptor.
+Their catalog position does not make them independent of `vdd_5v`: the setter
+and boot replay enforce the parent-child behavior described below. An explicit
+`vdd_5v=off` also clears `5v_otg`'s desired state, while ordinary child rails
+retain theirs.
+
+Old `switch/usb`, `gpio/GP17`, and `gpio/GP18` IDs are not aliases. New Save
+requests using them return `unknown_item`; a stored v1 record containing any of
+those removed IDs is malformed and is rejected as `invalid_snapshot`.
 
 The firmware classifies each saved entry as safe or dangerous through
 `linkr_debugger_config_classify_entry`:
 
-- Dangerous: any power `on` value; `switch/usb` (both routes); `switch/vin`
-  with value `1.8v`; any GPIO output value (the GPIO entry's value byte has
-  the output bit set).
-- Safe: power `off`; `switch/sd`; `switch/tf_wp`; `switch/vin` with value
-  `3.3v`; any GPIO input value.
+- Dangerous: any power `on` value; any GPIO
+  output value (the GPIO entry's value byte has the output bit set).
+- Safe: power `off`; `switch/sd`; `switch/tf_wp`; any GPIO input value.
 
 The `requires_confirm` flag on each catalog row is computed by the firmware
 from the catalog row's current value or saved value. The host never overrides
@@ -170,15 +188,18 @@ boot.
 
 ## Boot Restore
 
-Boot restores defaults first. Power outputs are off, `switch sd` is
-`target`, `switch usb` is `target`, `switch tf_wp` is `writable`,
-`switch vin` is `3.3v`, and the allowlisted GPIOs are in input mode. The
+Boot restores defaults first. Power outputs are off (including the
+`vdd_5v` children `5v_usb_hub` and `5v_otg`), `switch sd` is
+`target`, `switch tf_wp` is `writable`,
+and the allowlisted GPIOs are in input mode. The
 persistent-configuration service then loads the snapshot from
 `linkr/config/snapshot`. A corrupt, unsupported, missing, or
 backend-unavailable snapshot does not block startup; the boot path reports
-the reason and continues with the defaults. Every structurally valid v1 snapshot replays every saved entry, including dangerous values, on every normal boot through the shared ten-stage order; `pending` stays zero after
-a successful boot replay, `current` matches the saved value, and
-`apply_state` is `applied` for every replayed row.
+the reason and continues with the defaults. Every structurally valid v1
+snapshot replays every saved entry, including dangerous values, on every normal
+boot through the shared ten-stage order; `pending` stays zero after a
+successful boot replay, `current` matches the saved value, and `apply_state` is
+`applied` for every replayed row.
 
 Save and boot share the same replay engine and the same ten-stage order,
 enforced by `linkr_debugger_config_replay_order_snapshot`:
@@ -186,17 +207,21 @@ enforced by `linkr_debugger_config_replay_order_snapshot`:
 1. Safe GPIO inputs (GPIOs in input mode).
 2. `switch sd`.
 3. `switch tf_wp`.
-4. `switch usb`.
-5. `power vdd_5v`.
-6. `power 12v_out`.
-7. `power 5v_out`.
-8. `power 20v_out`.
-9. `switch vin`.
+4. `power vdd_5v` (the parent rail).
+5. `power 5v_usb_hub` (the child branch).
+6. `power 5v_otg` (the port-VBUS child branch).
+7. `power 12v_out`.
+8. `power 5v_out`.
+9. `power 20v_out`.
 10. Saved GPIO outputs (GPIOs in output mode).
 
-A USB route change is applied before any explicit `vdd_5v` override so the
-coupled rail matches the route; omitting `vdd_5v` from the snapshot
-preserves the route-driven side effect.
+The parent is replayed before both children. Enabling either child also enables
+`vdd_5v` when needed; disabling a child leaves `vdd_5v` unchanged. Disabling
+`vdd_5v` disables `5v_otg` first, then `5v_usb_hub`; it also clears the OTG
+desired state. Enabling `vdd_5v` alone does not enable either child.
+`vdd_5v` is independent of every switch route; no route operation implicitly
+changes it. The OTG port is backfeed-capable; an off request does not prove
+that externally supplied VBUS is absent.
 
 The service mutex is held for the entire save or boot sequence. It acquires the
 capture owner and then the flash owner once before persisting and replaying, then releases flash and capture
@@ -226,8 +251,17 @@ the CLI/TUI, the Web UI, or the CDC shell.
 The HTTP API uses the same JSON envelope as the rest of the board:
 `schema`, `ok`, `command`, and either command-specific fields or
 `error.code` plus `error.message`. The command is always `config`. Every
-response includes `Cache-Control: no-store`. The default device URL is
-`http://172.29.203.1`.
+response includes `Cache-Control: no-store`. Set and export `BOARD_URL` to the
+identified board `.1` URL printed by the CDC shell `ip` before running any
+example. There is no fixed-address fallback. Replace the placeholder below;
+it is not an executable example:
+
+```text
+export BOARD_URL='http://<board-ip>'
+```
+
+All curl and CLI examples use the explicitly quoted `BOARD_URL`. Local tests
+supply a loopback URL and never discover or contact a physical board.
 
 The three endpoints are:
 
@@ -286,29 +320,35 @@ The HTTP status mapping for each error code is:
 
 ### Examples
 
+The dangerous examples below assume GP5 is currently configured as an output;
+an input-mode GP5 value is safe and does not require confirmation.
+
 <!-- persistent-config-example: curl-config-get -->
 ```sh
-curl -fsS http://172.29.203.1/api/v1/config
+curl -q -fsS "$BOARD_URL/api/v1/config"
 ```
 
 <!-- persistent-config-example: curl-config-save-safe -->
 ```sh
-curl -fsS -X PUT -H 'Content-Type: application/json' --data '{"items":["switch/sd"],"confirm":false}' http://172.29.203.1/api/v1/config
+curl -q -fsS -X PUT -H 'Content-Type: application/json' --data '{"items":["switch/sd"],"confirm":false}' "$BOARD_URL/api/v1/config"
 ```
 
 <!-- persistent-config-example: curl-config-save-dangerous -->
 ```sh
-curl -fsS -X PUT -H 'Content-Type: application/json' --data '{"items":["switch/usb"],"confirm":true}' http://172.29.203.1/api/v1/config
+curl -q -fsS -X PUT -H 'Content-Type: application/json' --data '{"items":["gpio/GP5"],"confirm":true}' "$BOARD_URL/api/v1/config"
 ```
 
 <!-- persistent-config-example: curl-config-save-dangerous-unconfirmed -->
 ```sh
-curl -fsS -X PUT -H 'Content-Type: application/json' --data '{"items":["switch/usb"],"confirm":false}' http://172.29.203.1/api/v1/config
+curl -q --fail-with-body -sS -X PUT -H 'Content-Type: application/json' --data '{"items":["gpio/GP5"],"confirm":false}' "$BOARD_URL/api/v1/config"
 ```
+
+This unconfirmed request is expected to return HTTP 409 and curl exit status 22;
+`--fail-with-body` preserves the JSON error body on stdout.
 
 <!-- persistent-config-example: curl-config-clear -->
 ```sh
-curl -fsS -X DELETE http://172.29.203.1/api/v1/config
+curl -q -fsS -X DELETE "$BOARD_URL/api/v1/config"
 ```
 
 ## Status And WebSocket Summary
@@ -332,7 +372,7 @@ malformed; Rust TUI clears support, focus, and confirmation when
 `snapshot.config` is `None`.
 
 The catalog, `snapshot.version`, the `items` array, the `dangerous_items`
-list, and the per-row `apply_state` only appear on the four dedicated HTTP
+list, and the per-row `apply_state` only appear on the three dedicated HTTP
 endpoints above. They are not carried on the status WebSocket.
 
 ## Rust CLI
@@ -357,7 +397,7 @@ verbatim, and lets the firmware validate the snapshot. The `--json` flag
 passes the raw firmware JSON through unchanged; without `--json`, the
 renderer prints a human-readable summary based on the envelope.
 
-The default base URL is `http://172.29.203.1`. The CLI sends
+The base URL is the board `.1` address of the host NCM `/30` (passed with `--url`). The CLI sends
 `Content-Type: application/json` and `Accept: application/json`. Before
 rendering it strictly binds the expected `action`, schema, command, and the
 action-specific required fields. It also rejects a response when its HTTP
@@ -373,22 +413,22 @@ snapshot version: `1` when a snapshot is present and `null` when absent.
 
 <!-- persistent-config-example: cli-config-show -->
 ```sh
-radxa-linkr-debuggerctl config show
+radxa-linkr-debuggerctl --url "$BOARD_URL" --json config show
 ```
 
 <!-- persistent-config-example: cli-config-save-safe -->
 ```sh
-radxa-linkr-debuggerctl config save switch/sd
+radxa-linkr-debuggerctl --url "$BOARD_URL" --json config save switch/sd
 ```
 
 <!-- persistent-config-example: cli-config-save-dangerous -->
 ```sh
-radxa-linkr-debuggerctl config save --confirm switch/usb
+radxa-linkr-debuggerctl --url "$BOARD_URL" --json config save --confirm gpio/GP5
 ```
 
 <!-- persistent-config-example: cli-config-clear -->
 ```sh
-radxa-linkr-debuggerctl config clear
+radxa-linkr-debuggerctl --url "$BOARD_URL" --json config clear
 ```
 
 ## Interactive TUI
@@ -425,7 +465,7 @@ confirmation.
 
 ## Embedded Web UI
 
-The embedded Web UI talks to the same four HTTP endpoints and the same
+The embedded Web UI talks to the same three HTTP endpoints and the same
 WebSocket summary. Its source is under repository `web/`. The Web UI is
 HTTP-driven and does not keep its own copy of the snapshot.
 
@@ -623,11 +663,22 @@ service are exercised by:
 These tests run against a loopback mock or a host-side test binary and do
 not require the board. They are not real-hardware HIL.
 
+`make persistent-configuration-docs` prepares locked Cargo dependencies, then
+validates the current catalog/size/NVS facts and the bilingual summaries. Its
+tests build the CLI with `--locked --offline` and execute the marked curl and CLI
+examples extracted from this actual document, as well as synthetic fixtures,
+against a loopback-only HTTP mock. A passing checker does not expand any dated
+HIL verdict to the current 19-entry / 88-byte catalog or the OTG replay step.
+
 The 2026-08-05 real-hardware HIL passed the v1 save-and-apply flow.
 See the
 [dated v1-save persistent-configuration HIL report](../testing/results/2026-08-05-persistent-config-v1-save-hil.md).
 The historical 2026-07-30 real-hardware HIL passed all six runner flows; see
 the [historical six-flow report](../testing/results/2026-07-30-persistent-config-hil.md).
+The final 2026-10-21 x1.2 image additionally exercised the 18-entry / 84-byte
+catalog, the fifth `power/5v_usb_hub` item, parent-child power behavior, and a
+child-only snapshot across reboot. See the
+[2026-10-21 x1.2 HIL report](../testing/results/2026-10-21-x1.2-adc-pinout-j4-hil.md).
 The board-level procedure remains defined by
 [docs/testing/hil-functional-test-spec.md](../testing/hil-functional-test-spec.md)
 and validated:
@@ -643,6 +694,10 @@ and validated:
 - v1 dangerous Save plus two consecutive cold reboots: every saved entry
   is replayed on each boot, and the saved snapshot is preserved across
   recovery paths.
+- For that 2026-10-21 image, the 18-entry catalog serialized at most 84 bytes;
+  `power/5v_usb_hub` was a normal item and omitting it did not enable the hub.
+- Replaying a child-only `power/5v_usb_hub=on` snapshot brings up `vdd_5v`
+  first, so a post-reboot GET reports both rails on.
 
 This dated board evidence is separate from the local suites above. Future local
 tests remain distinct from real-hardware HIL and cannot replace a board run when
@@ -660,8 +715,8 @@ Firmware implementation:
   service mutex, capture/flash owner acquisition and reverse release, save
   (persist plus replay), boot restore, and clear entry points.
 - [apps/radxa_linkr_debugger/src/linkr_debugger_config_replay.c](../../apps/radxa_linkr_debugger/src/linkr_debugger_config_replay.c):
-  ten-stage replay order shared by Save and boot restore, and
-  stop-first-failure replay.
+  ten-stage replay order shared by Save and boot restore, parent-before-children
+  power ordering, and stop-first-failure replay.
 - [apps/radxa_linkr_debugger/src/linkr_debugger_config_codec.c](../../apps/radxa_linkr_debugger/src/linkr_debugger_config_codec.c):
   catalog, magic `LRCF`, version `1`, entry format, encode and decode
   validation, dangerous classification.
@@ -690,9 +745,9 @@ Firmware implementation:
 - [apps/radxa_linkr_debugger/src/linkr_debugger_flash_arbiter.c](../../apps/radxa_linkr_debugger/src/linkr_debugger_flash_arbiter.c):
   flash owner arbitration between OTA and the persistent-configuration
   service.
-- [apps/radxa_linkr_debugger/boards/rpi_pico2_rp2350a_m33_mcuboot.conf](../../apps/radxa_linkr_debugger/boards/rpi_pico2_rp2350a_m33_mcuboot.conf):
+- [apps/radxa_linkr_debugger/boards/rpi_pico2_rp2350a_m33_0_mcuboot.conf](../../apps/radxa_linkr_debugger/boards/rpi_pico2_rp2350a_m33_0_mcuboot.conf):
   `CONFIG_NVS`, `CONFIG_SETTINGS`, `CONFIG_SETTINGS_NVS`,
-  `CONFIG_NVS_DATA_CRC`, and `CONFIG_SETTINGS_NVS_SECTOR_COUNT=8`.
+  `CONFIG_NVS_DATA_CRC`, and `CONFIG_SETTINGS_NVS_SECTOR_COUNT=32`.
 
 Host CLI and TUI implementation:
 
@@ -710,7 +765,7 @@ Host CLI and TUI implementation:
   `--confirm` handling.
 - [cmd-ng/src/client.rs](../../cmd-ng/src/client.rs):
   HTTP client for `GET`, `PUT /api/v1/config`,
-  `DELETE /api/v1/config`, default base URL, and envelope validation.
+  `DELETE /api/v1/config`, base-URL override, and envelope validation.
 - [cmd-ng/src/tui/config_io.rs](../../cmd-ng/src/tui/config_io.rs): TUI mutation
   plus authoritative refresh.
 

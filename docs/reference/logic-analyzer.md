@@ -16,8 +16,9 @@ Bounded pre-trigger is available for `rising`, `falling`, and `either` under the
 contract in the Capture Parameters section.
 
 **Native sigrok/PulseView**: Connects directly via raw-TCP on port 5556.
-Use `sigrok-cli -d linkr-debugger:conn=tcp-raw/172.29.203.1/5556` or the
-PulseView GUI with the same connection string.
+Use `sigrok-cli -d "linkr-debugger:conn=tcp-raw/${BOARD_IPV4}/5556"` or the
+PulseView GUI with the same connection string, substituting the board's reachable
+NCM IPv4 address for `BOARD_IPV4`.
 
 ### Supported Modes
 
@@ -26,8 +27,35 @@ PulseView GUI with the same connection string.
 | FAST8 | GP10-GP17 | 8-channel capture |
 | WIDE11 | GP10-GP20 | 11-channel capture; GP29 excluded from LA (ADC3 voltage monitor; ADC3-owned and input-only) |
 
-GP7-GP9 and GP29 are not available in Sigrok modes. The Web UI sigrok pin
-selection is limited to GP10-GP20; GP29 stays in the persisted/safe catalog but is ADC3-owned and input-only on this firmware (ADC3 voltage monitor).
+GP7-GP9 and GP29 are not available in the current Sigrok modes. Native Sigrok
+still exposes the FAST8/WIDE11 physical ranges above. The Web UI temporarily
+limits its selectable channels to GP12-GP16; ADC1-ADC3 digital capture and the
+planned BOARD8 catalog are not implemented. A Web selection inside GP12-GP16
+can still use a physical FAST8 lane that includes GP10/GP11, so J4 remains
+paused while that capture or stream owns the lane.
+
+FAST8 and WIDE11 include GP10/GP11, and SINGLE includes GP10; these are the J4
+UART1 TX/RX pins. While a capture owns those pins, PIO2 drives the capture
+function and the J4 CDC ACM bridge has no UART path on the owned pins, so J4
+serial traffic is unavailable. Cleanup restores `GPIO_FUNC_UART_AUX` on the pins
+the capture configured; the J4 bridge works again without a reboot. Do not
+expect J4 UART traffic during an active capture that selects GP10 or GP11.
+
+### GPIO Ownership
+
+Both capture transports reserve the full physical sampling-lane pin set before
+hardware preparation, not just the channels selected for display. Ownership
+lasts until DMA/PIO have stopped and the pin mux has been restored, including
+failure and cancellation cleanup. An existing safe-GPIO output on any reserved
+lane pin makes capture preparation fail rather than taking over that output.
+
+While reserved, safe-GPIO input and output setters both reject changes with
+`-EBUSY`, mapped to HTTP 409 with `error.code` `busy`; WebSocket uses `busy`
+as well. The message is `GPIO is reserved by a capture`.
+Stop capture and wait for cleanup before changing
+those GPIOs; do not automatically change directions to seize the pins.
+GP20 remains a read-only I2C tap: capture does not reconfigure GP20 or GP21 or
+change their I2C electrical behavior.
 
 ### Capture Parameters
 
@@ -85,7 +113,19 @@ DATA metadata is 8 bytes. Sample indices are modulo 24 bits; wrap is not a termi
 
 On overrun, possible overrun, transport backpressure, or bounded-capture completion,
 the firmware emits a terminal event and stops rather than silently continuing (lossless-or-stop).
-The packed ring reuses the 148856 B total backing allocation (sized to max(normal, burst)=148856 B); the WIDE11 144184 B hardware slice and the 30720 B WS telemetry ring share that allocation.
+The packed ring reuses the 144184 B total backing allocation (sized to max(normal, burst)=144184 B); the WIDE11 144184 B hardware slice and the 43008 B WS telemetry ring share that allocation.
+
+The normal arena layout retains the 173-row ADC ring (43008 B slice), a 136 B
+host-stream power-capture state, and 16480 B of normal Sigrok WS payload storage.
+The 144 B normal pool control structure remains resident outside the arena:
+locks, FIFO nodes and lease metadata must never alias DMA sample storage. Its
+existing lock atomically closes the allocation gate only when all normal leases,
+queued frames and sender-held frames are free. Client cleanup cannot reclaim a
+producer- or sender-held lease; restoration rebinds storage before reopening the
+gate and does not clear the resident lock. DATA and terminal slot capacities are
+unchanged. The resulting normal layout is 95464 B; burst still determines the
+144184 B backing allocation. See the
+[capture architecture](capture-trigger-architecture.md#memory-resources).
 
 Arena pause/resume is a lossless, generation-scoped handshake. The ADC sampler
 atomically consumes preposted CONFIG/RESUME events, and an old generation's
@@ -233,9 +273,21 @@ The three physical capture plans:
   12500 B source at 100 MHz (100000 samples × 1 bit). A FAST8 physical plan, not a separate Sigrok wire mode.
 - **FAST8**: one 8-bit lane (GP10-GP17), autopush32, 4 samples per 32-bit word,
   100000 B source at 100 MHz (100000 samples × 8 bits)
-- **WIDE11**: two capture SMs: SM-A (GP10-GP17, 8-bit autopush32, 100000 B) and SM-B (GP18-GP20, 3-bit autopush30, 40000 B); two DMA channels; 144184 B burst slice (overlays the 148856 B total backing allocation); triggered deep burst adds a third trigger-only SM
+- **WIDE11**: two capture SMs: SM-A (GP10-GP17, 8-bit autopush32, 100000 B) and SM-B (GP18-GP20, 3-bit autopush30, 40000 B); two DMA channels; 144184 B burst slice (overlays the 144184 B total backing allocation); triggered deep burst adds a third trigger-only SM
 
-GP29 is excluded from WIDE11 LA (ADC3 voltage monitor; ADC3-owned and input-only). WIDE11 verification is
+GP29 is excluded from WIDE11 LA (ADC3 voltage monitor; ADC3-owned and input-only).
+On x1.2, GP20 is the PIO I2C **SCL** and GP21 is **SDA**. WIDE11 keeps GP20 as a
+read-only tap: the LA does not reconfigure GP20/GP21 pins, so PIO0 keeps
+driving the INA226/CH224A bus while PIO2 samples the pad. The host still
+receives the same 11-lane mapping; the GP20 lane shows the I2C SCL. Acceptance
+must never drive or pull GP20 low: that contends with the I2C master. Verify the
+tap by observing SCL activity from the board's own I2C traffic. The x1.2 board
+has no board-mounted SCL/SDA pull-up, so an idle-high check is valid only when
+the HIL fixture documents an external pull-up and satisfies the cross-domain
+electrical prerequisites in the HIL specification. Never substitute the RP2350
+internal pull-up or treat an unknown high source as a pass. GP19 is the CH224A
+PD strap and must be left high-impedance for the same reason. INA226 telemetry
+while WIDE11 is running remains a HIL item. WIDE11 verification is
 covered by the historical 2026-07-27 freeze-final HIL matrices below.
 
 **Historical WIDE12 baseline (not current WIDE11; retained for context only)**:
@@ -275,7 +327,9 @@ deep-burst path on the representative HIL setup. They are not evidence for the
   `disconnects=0`, `overrun_events=0`, `error_events=0`, with a clean STOP_RESP
   and post-capture board-health recovery. This is the only physical-stimulus mapping
   pattern covered by the freeze-final HIL; **it does not demonstrate high-state
-  mapping on GP18–GP20 or simultaneous dual-lane transitions**. See
+  mapping on GP18–GP20 or simultaneous dual-lane transitions**. The run predates
+  x1.2, where GP20 is the I2C SCL: holding GP11–GP20 low is not a valid x1.2
+  procedure and must not be reused for acceptance. See
   `docs/testing/hil-functional-test-spec.md` and the SKILL before claiming full
   WIDE11 high-state mapping.
 - **Telemetry isolation** (`logic-analyzer-wide11-telemetry-isolation-freeze-final-sequential.json`):
@@ -334,10 +388,18 @@ the arena slice by 192 bytes. SINGLE uses 16,384-sample chunks represented by 2,
 chronological packed bytes, so each chunk still fits an existing WS slot. Aligned
 spans copy directly from the one-bit DMA ring; wrapped or non-byte-aligned spans
 use the extraction fallback. Exact FAST8 copies the DMA byte ring directly; exact WIDE11
-combines its 8-bit and 3-bit lanes with running word counters, while sparse/reordered selections
-retain the generic decoder. Packed chunks are 4,096 FAST8 or 2,048 WIDE11 samples. Protocol v2
-uses BIT_PACK_RLE for one value, PACKED_PALETTE2 for two values when smaller than RLE, and
-BIT_PACK/RLE fallback for other chunks. WS pre-encodes in the leased slot; TCP encodes in place
+combines its 8-bit and 3-bit lanes with running word counters. FAST8 also extracts an
+ascending contiguous subset within its byte lane using a shift and mask per sample;
+noncontiguous or reordered selections retain the generic decoder. This includes
+GP12–GP16 without changing their compact bit order. See the
+[five-channel overrun diagnosis](../testing/results/2026-11-06-five-channel-overrun-fix.md).
+Packed chunks are 4,096 FAST8 or 2,048 WIDE11 samples. Protocol v2
+selects the shortest valid BIT_PACK/RLE/palette representation and uses DENSE_BITS
+when cross-sample N-bit packing is strictly smaller. Existing SINGLE streaming
+retains its chronological bit path. This reduces five-channel incompressible
+payloads by 37.5% without changing sample indices or chunk limits; it is not an
+USB throughput measurement. See the [wire codec contract](sigrok-linkr-v2.md#data-8--n-bytes).
+WS pre-encodes in the leased slot; TCP encodes in place
 and caps its dynamic queue at 10 DATA frames plus terminal reserve. Sink and transport threads
 run at priority 8. Temporary slot exhaustion
 yields and retries without advancing the reader; true ring overwrite pressure
@@ -345,14 +407,14 @@ retains the lossless-or-stop terminal behavior. When the writer is frozen on a t
 selection, the freeze policy (described under "Terminal selection freezes the
 writer" above) disables the trigger SM and the sampler SM(s) and aborts the ring
 DMA channel(s) without releasing the channels back to the pool, so the consumer
-can only drain already-committed ring data. The packed ring reuses the 148856 B total backing
-allocation (sized to max(normal, burst)=148856 B); the WIDE11 144184 B hardware slice and the
-30720 B WS telemetry ring share that backing allocation.
+can only drain already-committed ring data. The packed ring reuses the 144184 B total backing
+allocation (sized to max(normal, burst)=144184 B); the WIDE11 144184 B hardware slice and the
+43008 B WS telemetry ring share that backing allocation.
 
 The generic packed burst path uses a dual-SM packed arena: SM-A captures
 GP10-GP17 (8-bit autopush32, 100000 B source) and SM-B captures GP18-GP20 (3-bit
 autopush30, 40000 B source), with 140000 B total from two DMA channels and a
-144184 B burst slice (overlays the 148856 B total backing allocation). This is the WIDE11 architecture; GP29 is excluded from
+144184 B burst slice (overlays the 144184 B total backing allocation). This is the WIDE11 architecture; GP29 is excluded from
 WIDE11 LA. NONE deep burst uses two capture SMs; triggered deep burst adds a third SM
 running the 3-instruction trigger program. The three physical plans: SINGLE (one 1-bit lane, autopush32,
 32 samples/word, 12500 B at 100 MHz), FAST8 (one 8-bit lane, autopush32, 4 samples/word,
@@ -382,25 +444,34 @@ WebSocket binary protocol. The workflow:
 2. Connect to returned `/api/v1/ws/<slot>` WebSocket URL
 3. Speak sigrok binary protocol over the WebSocket
 
-The logic analyzer is available in the Web UI under the **Terminal workspace**,
-alongside the serial terminal. Captured samples can be decoded in the browser using
-the project-owned Rust/WASM logic decoder: the stable decoder URLs are
+The logic analyzer has its own **Logic Analyzer workspace** in the Web UI. A
+single timeline displays bounded captures or live Stream data, with protocol
+annotations aligned to the same sample axis. Samples are decoded in the browser
+using the project-owned Rust/WASM logic decoder; the stable decoder URLs are
 `/assets/decoder/logic-decoder.js` and `/assets/decoder/logic-decoder_bg.wasm`,
 served with `application/wasm` MIME for the WASM asset and gzip-compressed.
 
 The decoder supports UART, I2C, and SPI protocols only; it is not a
 libsigrokdecode Python plugin compatibility layer.
 
-Completed captures can be previewed in the waveform view and exported as CSV or
-PulseView `.sr` files. The browser decoder operates on completed bounded captures
-only, not on stream data.
+Completed bounded captures can be previewed and exported as CSV or PulseView
+`.sr` files. Stream data uses the same waveform view and a bounded visible
+window for live decoding. At rates up to 25 MHz Stream is the rolling path. At
+supported 100/125 MHz combinations with `GENERIC_PACKED_BURST`, Stream is one
+capacity-bounded CONFIG v1 `post=0` burst and stops
+when the 100000-sample device buffer fills; the Web UI retains that final data
+as a read-only Stream snapshot rather than presenting it as a bounded capture.
 
 ## Native Sigrok Integration
 
-Native sigrok-cli and PulseView connect via raw-TCP on port 5556:
+Native sigrok-cli and PulseView connect via raw-TCP on port 5556. The listener
+binds `0.0.0.0:5556` rather than a fixed subnet address. Set `BOARD_IPV4` to the
+board's reachable IPv4 address on the local NCM interface; `0.0.0.0` is a bind
+address, not a client destination. This does not change protocol or access-control
+semantics.
 
 ```sh
-sigrok-cli -d linkr-debugger:conn=tcp-raw/172.29.203.1/5556 --scan
+sigrok-cli -d "linkr-debugger:conn=tcp-raw/${BOARD_IPV4}/5556" --scan
 ```
 
 The protocol is the sigrok binary protocol (see `docs/reference/sigrok-linkr-v2.md`).

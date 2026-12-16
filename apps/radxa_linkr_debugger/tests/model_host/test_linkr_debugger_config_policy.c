@@ -26,29 +26,25 @@ static const struct expected_item expected_catalog[] = {
 	  LINKR_DEBUGGER_CONFIG_POWER_VDD_5V_ID },
 	{ "power/20v_out", LINKR_DEBUGGER_CONFIG_DOMAIN_POWER,
 	  LINKR_DEBUGGER_CONFIG_POWER_20V_OUT_ID },
+	{ "power/5v_usb_hub", LINKR_DEBUGGER_CONFIG_DOMAIN_POWER,
+	  LINKR_DEBUGGER_CONFIG_POWER_5V_USB_HUB_ID },
+	{ "power/5v_otg", LINKR_DEBUGGER_CONFIG_DOMAIN_POWER,
+	  LINKR_DEBUGGER_CONFIG_POWER_5V_OTG_ID },
 	{ "switch/sd", LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
 	  LINKR_DEBUGGER_CONFIG_SWITCH_SD_ID },
-	{ "switch/usb", LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-	  LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID },
 	{ "switch/tf_wp", LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
 	  LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID },
-	{ "switch/vin", LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-	  LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID },
-	{ "gpio/GP7", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 7U },
-	{ "gpio/GP8", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 8U },
-	{ "gpio/GP9", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 9U },
-	{ "gpio/GP10", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 10U },
-	{ "gpio/GP11", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 11U },
-	{ "gpio/GP12", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 12U },
-	{ "gpio/GP13", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 13U },
-	{ "gpio/GP14", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 14U },
-	{ "gpio/GP15", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 15U },
-	{ "gpio/GP16", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 16U },
-	{ "gpio/GP17", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 17U },
-	{ "gpio/GP18", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 18U },
-	{ "gpio/GP19", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 19U },
-	{ "gpio/GP20", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 20U },
 	{ "gpio/GP29", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 29U },
+	{ "gpio/GP5", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 5U },
+	{ "gpio/GP16", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 16U },
+	{ "gpio/GP6", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 6U },
+	{ "gpio/GP15", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 15U },
+	{ "gpio/GP14", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 14U },
+	{ "gpio/GP13", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 13U },
+	{ "gpio/GP12", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 12U },
+	{ "gpio/GP9", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 9U },
+	{ "gpio/GP8", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 8U },
+	{ "gpio/GP7", LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 7U },
 };
 
 struct value_case {
@@ -69,26 +65,22 @@ static const struct value_case value_cases[] = {
 	  LINKR_DEBUGGER_CONFIG_POWER_ON, true },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_POWER, LINKR_DEBUGGER_CONFIG_POWER_20V_OUT_ID,
 	  LINKR_DEBUGGER_CONFIG_POWER_ON, true },
+	{ LINKR_DEBUGGER_CONFIG_DOMAIN_POWER, LINKR_DEBUGGER_CONFIG_POWER_5V_USB_HUB_ID,
+	  LINKR_DEBUGGER_CONFIG_POWER_ON, true },
+	{ LINKR_DEBUGGER_CONFIG_DOMAIN_POWER, LINKR_DEBUGGER_CONFIG_POWER_5V_OTG_ID,
+	  LINKR_DEBUGGER_CONFIG_POWER_ON, true },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_SD_ID,
 	  LINKR_DEBUGGER_CONFIG_SD_TARGET, false },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_SD_ID,
 	  LINKR_DEBUGGER_CONFIG_SD_USB_READER, false },
-	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID,
-	  LINKR_DEBUGGER_CONFIG_USB_PC, true },
-	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID,
-	  LINKR_DEBUGGER_CONFIG_USB_TARGET, true },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID,
 	  LINKR_DEBUGGER_CONFIG_TF_WP_WRITABLE, false },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID,
 	  LINKR_DEBUGGER_CONFIG_TF_WP_PROTECTED, false },
-	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID,
-	  LINKR_DEBUGGER_CONFIG_VIN_3V3, false },
-	{ LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID,
-	  LINKR_DEBUGGER_CONFIG_VIN_1V8, true },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 7U, 0U, false },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 13U, LINKR_DEBUGGER_CONFIG_GPIO_LEVEL, false },
 	{ LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 29U, LINKR_DEBUGGER_CONFIG_GPIO_OUTPUT, true },
-	{ LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 10U,
+	{ LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 16U,
 	  LINKR_DEBUGGER_CONFIG_GPIO_OUTPUT | LINKR_DEBUGGER_CONFIG_GPIO_LEVEL, true },
 };
 
@@ -125,6 +117,10 @@ static uint8_t control_value_for(const struct linkr_debugger_config_item_desc *i
 				 size_t index)
 {
 	if (item->domain == LINKR_DEBUGGER_CONFIG_DOMAIN_POWER) {
+		/* Keep the parent rail on so alternating child states stay coherent. */
+		if (item->item_id == LINKR_DEBUGGER_CONFIG_POWER_VDD_5V_ID) {
+			return LINKR_DEBUGGER_CONFIG_POWER_ON;
+		}
 		return (index & 1U) != 0U ? LINKR_DEBUGGER_CONFIG_POWER_ON :
 			LINKR_DEBUGGER_CONFIG_POWER_OFF;
 	}
@@ -132,12 +128,8 @@ static uint8_t control_value_for(const struct linkr_debugger_config_item_desc *i
 		switch (item->item_id) {
 		case LINKR_DEBUGGER_CONFIG_SWITCH_SD_ID:
 			return LINKR_DEBUGGER_CONFIG_SD_USB_READER;
-		case LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID:
-			return LINKR_DEBUGGER_CONFIG_USB_TARGET;
 		case LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID:
 			return LINKR_DEBUGGER_CONFIG_TF_WP_PROTECTED;
-		case LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID:
-			return LINKR_DEBUGGER_CONFIG_VIN_3V3;
 		default:
 			break;
 		}
@@ -251,7 +243,7 @@ static void assert_confirmation_tail_clear(
 	}
 }
 
-static void test_resolve_all_23_exact_ids_and_preserves_request_order(void)
+static void test_resolve_all_18_exact_ids_and_preserves_request_order(void)
 {
 	struct linkr_debugger_config_save_request request;
 	struct linkr_debugger_config_resolved_selection selection;
@@ -282,7 +274,7 @@ static void test_resolve_all_23_exact_ids_and_preserves_request_order(void)
 	memset(&request, 0, sizeof(request));
 	append_id(&request, "gpio/GP29");
 	append_id(&request, "power/5v_out");
-	append_id(&request, "switch/vin");
+	append_id(&request, "switch/tf_wp");
 	append_id(&request, "gpio/GP7");
 	append_id(&request, "switch/sd");
 	resolve_or_die(&request, &selection);
@@ -294,7 +286,7 @@ static void test_resolve_all_23_exact_ids_and_preserves_request_order(void)
 					       LINKR_DEBUGGER_CONFIG_POWER_5V_OUT_ID));
 	assert(selection.items[2] ==
 	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-					       LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID));
+					       LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID));
 	assert(selection.items[3] ==
 	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 7U));
 	assert(selection.items[4] ==
@@ -341,6 +333,10 @@ static void test_resolve_rejects_malformed_requests(void)
 	assert_resolve_error(&request, LINKR_DEBUGGER_CONFIG_SERVICE_UNKNOWN_ITEM);
 
 	memset(&request, 0, sizeof(request));
+	append_id(&request, "switch/usb");
+	assert_resolve_error(&request, LINKR_DEBUGGER_CONFIG_SERVICE_UNKNOWN_ITEM);
+
+	memset(&request, 0, sizeof(request));
 	append_id(&request, "12v_out");
 	assert_resolve_error(&request, LINKR_DEBUGGER_CONFIG_SERVICE_UNKNOWN_ITEM);
 
@@ -366,10 +362,10 @@ static void test_project_copies_selected_values_in_selection_order(void)
 
 	build_coherent_control(&control);
 	memset(&request, 0, sizeof(request));
-	append_id(&request, "gpio/GP10");
-	append_id(&request, "switch/usb");
+	append_id(&request, "gpio/GP15");
+	append_id(&request, "switch/tf_wp");
 	append_id(&request, "power/12v_out");
-	append_id(&request, "gpio/GP7");
+	append_id(&request, "gpio/GP12");
 	resolve_or_die(&request, &selection);
 	seed_snapshot(&projected);
 	assert(linkr_debugger_config_policy_project_available_snapshot(
@@ -377,21 +373,20 @@ static void test_project_copies_selected_values_in_selection_order(void)
 	       LINKR_DEBUGGER_CONFIG_SERVICE_OK);
 	assert(projected.entry_count == 4U);
 	assert(projected.entries[0].domain == LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO);
-	assert(projected.entries[0].item_id == 10U);
-	assert(projected.entries[0].value ==
-	       (LINKR_DEBUGGER_CONFIG_GPIO_OUTPUT | LINKR_DEBUGGER_CONFIG_GPIO_LEVEL));
+	assert(projected.entries[0].item_id == 15U);
+	assert(projected.entries[0].value == 0U);
 	assert(projected.entries[1].domain == LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH);
-	assert(projected.entries[1].item_id == LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID);
-	assert(projected.entries[1].value == LINKR_DEBUGGER_CONFIG_USB_TARGET);
+	assert(projected.entries[1].item_id == LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID);
+	assert(projected.entries[1].value == LINKR_DEBUGGER_CONFIG_TF_WP_PROTECTED);
 	assert(projected.entries[2].domain == LINKR_DEBUGGER_CONFIG_DOMAIN_POWER);
 	assert(projected.entries[2].item_id == LINKR_DEBUGGER_CONFIG_POWER_12V_OUT_ID);
 	assert(projected.entries[2].value == LINKR_DEBUGGER_CONFIG_POWER_OFF);
 	assert(projected.entries[3].domain == LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO);
-	assert(projected.entries[3].item_id == 7U);
-	assert(projected.entries[3].value == 0U);
+	assert(projected.entries[3].item_id == 12U);
+	assert(projected.entries[3].value == LINKR_DEBUGGER_CONFIG_GPIO_OUTPUT);
 }
 
-static void test_project_full_23_items_copies_every_value_exactly(void)
+static void test_project_full_18_items_copies_every_value_exactly(void)
 {
 	struct linkr_debugger_control_snapshot control;
 	struct linkr_debugger_config_save_request request;
@@ -504,7 +499,7 @@ static void test_project_rejects_unavailable_selected_items(void)
 
 	build_coherent_control(&control);
 	control.items[0].available = false;
-	control.items[22].available = false;
+	control.items[LINKR_DEBUGGER_CONFIG_MAX_ENTRIES - 1U].available = false;
 	seed_snapshot(&projected);
 	assert(linkr_debugger_config_policy_project_available_snapshot(
 		       &control, &selection, &projected) ==
@@ -525,7 +520,7 @@ static void assert_canonical_order(const struct linkr_debugger_config_snapshot *
 	}
 }
 
-static void test_canonicalize_sorts_shuffled_23_entries_stably(void)
+static void test_canonicalize_sorts_shuffled_18_entries_stably(void)
 {
 	struct linkr_debugger_control_snapshot control;
 	struct linkr_debugger_config_save_request request;
@@ -548,14 +543,25 @@ static void test_canonicalize_sorts_shuffled_23_entries_stably(void)
 	assert(projected.entry_count == LINKR_DEBUGGER_CONFIG_MAX_ENTRIES);
 	assert_canonical_order(&projected);
 	for (size_t i = 0U; i < linkr_debugger_config_item_count; i++) {
-		assert(projected.entries[i].domain == control.items[i].domain);
-		assert(projected.entries[i].item_id == control.items[i].item_id);
-		assert(projected.entries[i].value == control.items[i].value);
+		const struct linkr_debugger_config_item_desc *item =
+			linkr_debugger_config_find_item(projected.entries[i].domain,
+						 projected.entries[i].item_id);
+		size_t control_index;
+
+		assert(item != NULL);
+		control_index = (size_t)(item - linkr_debugger_config_items);
+		assert(projected.entries[i].value == control.items[control_index].value);
 	}
 	assert(linkr_debugger_config_policy_canonicalize_snapshot(&projected) ==
 	       LINKR_DEBUGGER_CONFIG_SERVICE_OK);
 	for (size_t i = 0U; i < linkr_debugger_config_item_count; i++) {
-		assert(projected.entries[i].value == control.items[i].value);
+		const struct linkr_debugger_config_item_desc *item =
+			linkr_debugger_config_find_item(projected.entries[i].domain,
+						 projected.entries[i].item_id);
+
+		assert(item != NULL);
+		assert(projected.entries[i].value ==
+		       control.items[(size_t)(item - linkr_debugger_config_items)].value);
 	}
 }
 
@@ -582,7 +588,7 @@ static void test_canonicalize_rejects_malformed_snapshots(void)
 				  LINKR_DEBUGGER_CONFIG_SERVICE_INVALID_SNAPSHOT);
 
 	memset(&snapshot, 0, sizeof(snapshot));
-	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 21U, 0U);
+	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 10U, 0U);
 	assert_canonicalize_error(&snapshot, LINKR_DEBUGGER_CONFIG_SERVICE_UNKNOWN_ITEM);
 
 	memset(&snapshot, 0, sizeof(snapshot));
@@ -658,16 +664,14 @@ static void test_confirmation_report_lists_multi_danger_in_canonical_order(void)
 	struct linkr_debugger_config_operation_report report;
 
 	memset(&snapshot, 0, sizeof(snapshot));
-	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 10U,
+	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 12U,
 		     LINKR_DEBUGGER_CONFIG_GPIO_OUTPUT);
-	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-		     LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID, LINKR_DEBUGGER_CONFIG_VIN_1V8);
 	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_POWER,
 		     LINKR_DEBUGGER_CONFIG_POWER_20V_OUT_ID,
 		     LINKR_DEBUGGER_CONFIG_POWER_ON);
 	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 7U, 0U);
-	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-		     LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID, LINKR_DEBUGGER_CONFIG_USB_PC);
+	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 5U,
+		     LINKR_DEBUGGER_CONFIG_GPIO_OUTPUT | LINKR_DEBUGGER_CONFIG_GPIO_LEVEL);
 	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_POWER,
 		     LINKR_DEBUGGER_CONFIG_POWER_12V_OUT_ID,
 		     LINKR_DEBUGGER_CONFIG_POWER_ON);
@@ -678,7 +682,7 @@ static void test_confirmation_report_lists_multi_danger_in_canonical_order(void)
 	assert(linkr_debugger_config_policy_populate_confirmation_report(
 		       &snapshot, false, &report) ==
 	       LINKR_DEBUGGER_CONFIG_SERVICE_CONFIRMATION_REQUIRED);
-	assert(report.confirmation_count == 5U);
+	assert(report.confirmation_count == 4U);
 	assert(report.confirmation_items[0] ==
 	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_POWER,
 					       LINKR_DEBUGGER_CONFIG_POWER_12V_OUT_ID));
@@ -686,13 +690,9 @@ static void test_confirmation_report_lists_multi_danger_in_canonical_order(void)
 	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_POWER,
 					       LINKR_DEBUGGER_CONFIG_POWER_20V_OUT_ID));
 	assert(report.confirmation_items[2] ==
-	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-					       LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID));
+	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 5U));
 	assert(report.confirmation_items[3] ==
-	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-					       LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID));
-	assert(report.confirmation_items[4] ==
-	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 10U));
+	       linkr_debugger_config_find_item(LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 12U));
 	for (size_t i = 1U; i < report.confirmation_count; i++) {
 		const struct linkr_debugger_config_item_desc *previous =
 			report.confirmation_items[i - 1U];
@@ -709,7 +709,7 @@ static void test_confirmation_report_lists_multi_danger_in_canonical_order(void)
 	assert(linkr_debugger_config_policy_populate_confirmation_report(
 		       &snapshot, true, &report) == LINKR_DEBUGGER_CONFIG_SERVICE_OK);
 	assert(report.result == LINKR_DEBUGGER_CONFIG_SERVICE_OK);
-	assert(report.confirmation_count == 5U);
+	assert(report.confirmation_count == 4U);
 	assert_apply_report_fields_preserved(&report);
 }
 
@@ -728,8 +728,6 @@ static void test_confirmation_report_handles_safe_snapshot_and_malformed_calls(v
 	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
 		     LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID,
 		     LINKR_DEBUGGER_CONFIG_TF_WP_PROTECTED);
-	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
-		     LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID, LINKR_DEBUGGER_CONFIG_VIN_3V3);
 	append_entry(&snapshot, LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 29U, 0U);
 	seed_report(&report);
 	assert(linkr_debugger_config_policy_populate_confirmation_report(
@@ -807,19 +805,19 @@ static void test_full_pipeline_resolve_project_canonicalize_confirm(void)
 
 int main(void)
 {
-	test_resolve_all_23_exact_ids_and_preserves_request_order();
+	test_resolve_all_18_exact_ids_and_preserves_request_order();
 	test_resolve_rejects_malformed_requests();
 	test_project_copies_selected_values_in_selection_order();
-	test_project_full_23_items_copies_every_value_exactly();
+	test_project_full_18_items_copies_every_value_exactly();
 	test_project_rejects_incoherent_control_snapshots();
 	test_project_rejects_unavailable_selected_items();
-	test_canonicalize_sorts_shuffled_23_entries_stably();
+	test_canonicalize_sorts_shuffled_18_entries_stably();
 	test_canonicalize_rejects_malformed_snapshots();
 	test_confirmation_report_classifies_every_domain_value();
 	test_confirmation_report_lists_multi_danger_in_canonical_order();
 	test_confirmation_report_handles_safe_snapshot_and_malformed_calls();
 	test_full_pipeline_resolve_project_canonicalize_confirm();
-	printf("linkr_debugger_config_policy: resolve=23 project=23 canonical=23 "
-	       "confirm=17/17 passed\n");
+	printf("linkr_debugger_config_policy: resolve=18 project=18 canonical=18 "
+	       "confirm=16/16 passed\n");
 	return 0;
 }

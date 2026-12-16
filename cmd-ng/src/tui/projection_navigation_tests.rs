@@ -1,9 +1,86 @@
 use super::controls::{navigate, Nav};
 use super::events::handle_key;
-use super::gpio_fixture::{item_index, projection_model};
+use super::gpio_fixture::{generic_edge_model, item_index, projection_model, x1_2_model};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
+
+#[test]
+fn x1_2_navigation_ends_at_maskrom_without_removed_fallback_pins() -> Result<()> {
+    let mut model = x1_2_model()?;
+    for width in [80, 48, 47, 32] {
+        model.width = width;
+        let items = super::controls::control_items(&model);
+        let power_count = model.power_names.len();
+        assert_eq!(power_count, 5);
+        assert_eq!(
+            &items[power_count..power_count + 3],
+            [
+                super::controls::ControlItem::Switch("sd".to_string()),
+                super::controls::ControlItem::Switch("tf_wp".to_string()),
+                super::controls::ControlItem::Reboot
+            ]
+        );
+        model.control_idx = power_count - 1;
+        assert_eq!(navigate(&model, Nav::Down), power_count);
+        model.control_idx = power_count;
+        assert_eq!(navigate(&model, Nav::Up), power_count - 1);
+        model.control_idx = power_count + 1;
+        assert_eq!(navigate(&model, Nav::Down), power_count + 2);
+        model.control_idx = power_count + 2;
+        assert_eq!(navigate(&model, Nav::Down), item_index(&model, "GP29")?);
+        model.control_idx = item_index(&model, "GP29")?;
+        assert_eq!(navigate(&model, Nav::Up), power_count + 2);
+        model.control_idx = item_index(&model, "GP29")?;
+        assert_eq!(
+            navigate(&model, Nav::Right),
+            item_index(&model, if width >= 48 { "GP5" } else { "GP29" })?
+        );
+        assert_eq!(
+            navigate(&model, Nav::Down),
+            item_index(&model, if width >= 48 { "GP16" } else { "GP5" })?
+        );
+        model.control_idx = item_index(&model, "GP5")?;
+        assert_eq!(
+            navigate(&model, Nav::Down),
+            item_index(&model, if width >= 48 { "GP6" } else { "GP16" })?
+        );
+        model.control_idx = item_index(&model, "GP6")?;
+        assert_eq!(
+            navigate(&model, Nav::Up),
+            item_index(&model, if width >= 48 { "GP5" } else { "GP16" })?
+        );
+        model.control_idx = item_index(&model, "GP7")?;
+        assert_eq!(navigate(&model, Nav::Down), model.control_idx);
+        assert_eq!(navigate(&model, Nav::PageDown), model.control_idx);
+        model.control_idx = item_index(&model, "GP9")?;
+        assert_eq!(
+            navigate(&model, Nav::Right),
+            item_index(&model, if width >= 48 { "GP8" } else { "GP9" })?
+        );
+        model.control_idx = item_index(&model, "GP8")?;
+        assert_eq!(navigate(&model, Nav::Down), item_index(&model, "GP7")?);
+        handle_key(
+            &mut model,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            Instant::now(),
+        )?;
+        assert_eq!(model.control_idx, item_index(&model, "GP29")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn metadata_order_does_not_clamp_selection_to_the_last_visual_cells_raw_index() -> Result<()> {
+    let mut model = generic_edge_model()?;
+    // The last visual cell is GP9, whose raw index precedes both IO pins.
+    model.control_idx = item_index(&model, "GP10")?;
+    assert_eq!(navigate(&model, Nav::Right), item_index(&model, "GP16")?);
+    model.control_idx = item_index(&model, "GP16")?;
+    assert_eq!(navigate(&model, Nav::Left), item_index(&model, "GP10")?);
+    assert_eq!(navigate(&model, Nav::Down), item_index(&model, "GP9")?);
+    Ok(())
+}
 
 #[test]
 fn right_selects_the_metadata_sibling_cell() -> Result<()> {

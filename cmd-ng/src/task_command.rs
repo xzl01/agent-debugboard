@@ -1,5 +1,6 @@
 use crate::client::{BoardRequest, BoardTransport};
 use crate::json_contract::JSON_SCHEMA;
+use crate::task_api::TaskApi;
 use crate::task_blob::{TaskBlob, TaskError, TaskList};
 use crate::task_catalog::FirmwareTaskCatalog;
 use crate::task_envelope::{catalog_json, merged_task_catalog, BUILTIN_TASK_ID_PREFIX};
@@ -10,7 +11,7 @@ use crate::task_execution::{
 };
 pub(crate) use crate::task_output::TaskCommandIo;
 use crate::task_parse::{parse, TaskCommand, TASK_USAGE};
-use crate::task_store::TaskStore;
+use crate::task_store::{prepare_import, prepare_store, PreparedStore, TaskStore};
 use anyhow::Result;
 use reqwest::Method;
 use serde_json::json;
@@ -19,6 +20,40 @@ pub(crate) struct TaskRunner<'a> {
     client: &'a dyn BoardTransport,
     sleeper: &'a dyn TaskSleeper,
     cancellation: &'a dyn TaskCancellation,
+}
+
+pub(crate) enum PreparedTask {
+    Command(TaskCommand),
+    Store(PreparedStore),
+    Import { path: String, ir: String },
+}
+
+pub(crate) fn prepare(args: &[String]) -> Result<PreparedTask, (&'static str, TaskError)> {
+    let command = parse(args).map_err(|error| ("parse", error))?;
+    if let TaskCommand::Delete { task_id }
+    | TaskCommand::Source { task_id, .. }
+    | TaskCommand::Run { task_id } = &command
+    {
+        crate::task_blob::validate_task_id(task_id).map_err(|error| {
+            (
+                "parse",
+                TaskError::Command {
+                    code: "usage",
+                    message: error.to_string(),
+                },
+            )
+        })?;
+    }
+    match command {
+        TaskCommand::Store(args) => prepare_store(&args)
+            .map(PreparedTask::Store)
+            .map_err(|error| ("store", error)),
+        TaskCommand::Import { path } => {
+            let ir = prepare_import(&path).map_err(|error| ("import", error))?;
+            Ok(PreparedTask::Import { path, ir })
+        }
+        command => Ok(PreparedTask::Command(command)),
+    }
 }
 
 impl<'a> TaskRunner<'a> {
@@ -43,10 +78,24 @@ impl<'a> TaskRunner<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn run(&self, args: &[String], mut io: TaskCommandIo<'_>) -> Result<u8> {
-        let command = match parse(args) {
+        let prepared = match prepare(args) {
             Ok(command) => command,
-            Err(error) => return io.failure("parse", &error, 2),
+            Err((action, error)) => return io.failure(action, &error, 2),
+        };
+        self.run_prepared(prepared, io)
+    }
+
+    fn run_prepared(&self, prepared: PreparedTask, mut io: TaskCommandIo<'_>) -> Result<u8> {
+        let command = match prepared {
+            PreparedTask::Command(command) => command,
+            PreparedTask::Store(prepared) => {
+                return TaskStore::new(self.client).run_store(prepared, &mut io)
+            }
+            PreparedTask::Import { path, ir } => {
+                return TaskStore::new(self.client).run_import(&path, &ir, &mut io)
+            }
         };
         match command {
             TaskCommand::Help => {
@@ -54,25 +103,23 @@ impl<'a> TaskRunner<'a> {
                 Ok(0)
             }
             TaskCommand::List => self.run_list(&mut io),
-            TaskCommand::Store(args) => TaskStore::new(self.client).run_store(&args, &mut io),
+            TaskCommand::Store(_) | TaskCommand::Import { .. } => {
+                unreachable!("task files must be prepared locally")
+            }
+            TaskCommand::Delete { task_id } => {
+                TaskStore::new(self.client).run_delete(&task_id, &mut io)
+            }
+            TaskCommand::Export { path } => TaskStore::new(self.client).run_export(&path, &mut io),
+            TaskCommand::Source { task_id, path } => {
+                TaskStore::new(self.client).run_source_export(&task_id, &path, &mut io)
+            }
             TaskCommand::Run { task_id } => self.run_saved(&task_id, &mut io),
             TaskCommand::Clear => TaskStore::new(self.client).run_clear(&mut io),
         }
     }
 
     fn fetch_list(&self) -> Result<TaskList, TaskError> {
-        let output = self
-            .client
-            .send_text(BoardRequest {
-                method: Method::GET,
-                path: "/api/v1/tasks".to_string(),
-                query: Vec::new(),
-                body: None,
-            })
-            .map_err(|error| TaskError::Retrieval {
-                message: error.to_string(),
-            })?;
-        TaskList::from_raw(output)
+        TaskApi::new(self.client).metadata()
     }
 
     fn fetch_catalog(&self) -> Result<FirmwareTaskCatalog, TaskError> {
@@ -114,12 +161,26 @@ impl<'a> TaskRunner<'a> {
                 };
                 writeln!(
                     io.stdout,
-                    "{:<32} {:<40} requests={} source={}{}",
+                    "{:<32} {:<40} requests={} source={} lossless-source={}{}",
                     task.id,
                     task.name,
                     task.request_count,
                     task.source.name(),
+                    task.lossless_source,
                     collision,
+                )?;
+            }
+            if let Some(storage) = &list.storage {
+                writeln!(
+                    io.stdout,
+                    "storage nvs_total={} nvs_used={} nvs_free={} task_bytes={} reserve={} measured={} save_allowed={}",
+                    storage.total_bytes,
+                    storage.used_bytes,
+                    storage.free_bytes,
+                    storage.task_bytes,
+                    storage.reserve_bytes,
+                    storage.measured,
+                    storage.save_allowed,
                 )?;
             }
             if let Some(error) = catalog_error {
@@ -189,21 +250,21 @@ impl<'a> TaskRunner<'a> {
             }
             .into());
         }
-        let list = self.fetch_list()?;
-        let blob = TaskBlob::parse(&list.blob)?;
+        let snapshot = TaskApi::new(self.client).snapshot()?;
+        let blob = TaskBlob::parse(&snapshot.ir)?;
         let task = blob.task(task_id)?;
         executor.execute(&task.records, None)
     }
 }
 
-pub(crate) fn run(
+pub(crate) fn run_prepared(
     client: &dyn BoardTransport,
-    args: &[String],
+    command: PreparedTask,
     mut io: TaskCommandIo<'_>,
 ) -> Result<u8> {
     let cancellation = match ProcessCancellation::install() {
         Ok(cancellation) => cancellation,
         Err(error) => return io.failure("run", &error, 1),
     };
-    TaskRunner::with_cancellation(client, &ThreadSleeper, &cancellation).run(args, io)
+    TaskRunner::with_cancellation(client, &ThreadSleeper, &cancellation).run_prepared(command, io)
 }

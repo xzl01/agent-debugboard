@@ -12,6 +12,7 @@ import {
   LOGIC_ANALYZER_MIN_SAMPLE_RATE_HZ,
   LOGIC_ANALYZER_SAMPLE_RATES_HZ,
   LOGIC_ANALYZER_SIGROK_DISABLED_PINS,
+  LOGIC_ANALYZER_WEB_CAPTURE_PINS,
   LOGIC_ANALYZER_WEB_STREAM_MAX_SAMPLE_RATE_HZ,
   SAMPLE_RATES,
   assembleBoundedSigrokCapture,
@@ -32,7 +33,7 @@ import {
   getLogicAnalyzerUnsupportedRateReason,
   hasExactWide11PinSelection,
   isFast8PhysicalSpanSelection,
-  isWebSigrokPinSupported,
+  isSigrokPinSupported,
   mapSigrokLogicalChannel,
   normalizeLogicAnalyzerCapture,
   normalizeLogicAnalyzerConfig,
@@ -45,6 +46,7 @@ import {
   buildSigrokFrame,
   parseSigrokFrame,
   parseSigrokHeader,
+  SigrokCompression,
   SigrokFrameType,
   SigrokModeId,
   SigrokModeFlag,
@@ -69,7 +71,7 @@ const PRE_TRIGGER_CAPS: SigrokCapsResp = {
       channelCount: 8,
       sampleBytes: 1,
       maxSamplerateKhz: 125000,
-      compression: 3,
+      compression: 0x1f,
     },
     {
       modeId: SigrokModeId.WIDE11,
@@ -77,7 +79,7 @@ const PRE_TRIGGER_CAPS: SigrokCapsResp = {
       channelCount: 11,
       sampleBytes: 2,
       maxSamplerateKhz: 125000,
-      compression: 3,
+      compression: 0x1b,
     },
   ],
 };
@@ -871,7 +873,7 @@ test("classifies exact device-capacity stop, 99999 unexpected stop, and manual s
   );
 });
 
-test("filters unsupported Web sigrok pins without reintroducing a default selection", () => {
+test("filters unsupported sigrok hardware pins without reintroducing a default selection", () => {
   const config = normalizeLogicAnalyzerConfig({
     ...DEFAULT_CONFIG,
     selectedPins: [4, 7, 8, 9, 21, 28],
@@ -890,16 +892,25 @@ test("normalizes stale configs with out-of-range sample rates before use", () =>
   assert.equal(config.sampleRateHz, LOGIC_ANALYZER_MIN_SAMPLE_RATE_HZ);
 });
 
-test("publishes the Web sigrok pin allowlist and disabled pins", () => {
+test("limits the Web picker to five digital pins without narrowing the sigrok hardware allowlist", () => {
+  assert.deepEqual(LOGIC_ANALYZER_WEB_CAPTURE_PINS, [12, 13, 14, 15, 16]);
   assert.deepEqual(
     AVAILABLE_PINS.map((pin) => pin.pin),
+    [12, 13, 14, 15, 16]
+  );
+  assert.deepEqual(DEFAULT_CONFIG.selectedPins, [13]);
+  assert.deepEqual(
+    LOGIC_ANALYZER_CONFIG_V2_EXACT_WIDE11_PINS,
     [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
   );
   assert.deepEqual(LOGIC_ANALYZER_SIGROK_DISABLED_PINS, [7, 8, 9]);
-  assert.equal(isWebSigrokPinSupported(10), true);
-  assert.equal(isWebSigrokPinSupported(29), false);
-  assert.equal(isWebSigrokPinSupported(7), false);
-  assert.equal(isWebSigrokPinSupported(9), false);
+  for (const pin of [10, 11, 17, 18, 19, 20]) {
+    assert.equal(AVAILABLE_PINS.some((entry) => Number(entry.pin) === pin), false);
+    assert.equal(isSigrokPinSupported(pin), true);
+  }
+  for (const pin of [7, 8, 9, 27, 28, 29]) {
+    assert.equal(isSigrokPinSupported(pin), false);
+  }
   assert.equal(LOGIC_ANALYZER_WEB_STREAM_MAX_SAMPLE_RATE_HZ, 25000000);
 });
 
@@ -983,6 +994,20 @@ test("normalizes capture payload bounds and unsafe pin metadata", () => {
   assert.equal(capture.sampleCount, 520);
   assert.equal(capture.triggerIndex, 519);
   assert.equal(capture.samples.length, 520);
+});
+
+test("keeps all WIDE11 channels when capture metadata omits explicit pins", () => {
+  const capture = normalizeLogicAnalyzerCapture({
+    state: "done",
+    config: { pinCount: 11, pinBase: 10, sampleRateHz: 1000000 },
+    sampleCount: 1,
+    triggerIndex: 0,
+    samples: [{ timestampUs: 0, values: 0x7ff }],
+  });
+
+  assert.equal(capture.config.pinCount, 11);
+  assert.equal(capture.config.pinBase, 10);
+  assert.equal(capture.samples[0].values, 0x7ff);
 });
 
 test("reads API errors from either the root message or error.message", () => {
@@ -1135,4 +1160,24 @@ test("assembles bounded captures across mixed BIT_PACK and BIT_PACK_RLE frames",
   assert.equal(capture.sampleCount, 7);
   assert.equal(capture.triggerIndex, 4);
   assert.deepEqual(capture.values, [0x01, 0x05, 0x00, 0x07, 0x07, 0x03, 0x03]);
+});
+
+test("assembles sparse DENSE_BITS and existing codecs across u24 wrap without changing trigger indices", () => {
+  const channelMask = 0x0441;
+  const chunks = [
+    { sampleIndex: 0xfffffd, sampleCount: 3, compression: SigrokCompression.DENSE_BITS, samples: [0xc8, 0x01] },
+    { sampleIndex: 0, sampleCount: 2, compression: SigrokCompression.BIT_PACK, samples: [2, 5] },
+    { sampleIndex: 2, sampleCount: 2, compression: SigrokCompression.RLE, samples: [3, 2, 0] },
+    { sampleIndex: 4, sampleCount: 4, compression: SigrokCompression.PACKED_PALETTE2, samples: [0, 7, 0x0a] },
+    { sampleIndex: 8, sampleCount: 1, compression: SigrokCompression.RAW, samples: [1] },
+    { sampleIndex: 9, sampleCount: 2, compression: SigrokCompression.BIT_PACK_RLE, samples: [4, 2, 0] },
+  ];
+  const frames = chunks.map((chunk) => parseDataFrame(buildSigrokFrame(
+    0, SigrokFrameType.DATA, buildDataFramePayload({ ...chunk, channelMask })
+  )));
+  const capture = assembleBoundedSigrokCapture({ channelMask, triggerSampleIndex: 0, frames });
+  assert.equal(capture.firstSampleIndex, 0xfffffd);
+  assert.equal(capture.sampleCount, 14);
+  assert.equal(capture.triggerIndex, 3);
+  assert.deepEqual(capture.values, [0, 1, 7, 2, 5, 3, 3, 0, 7, 0, 7, 1, 4, 4]);
 });

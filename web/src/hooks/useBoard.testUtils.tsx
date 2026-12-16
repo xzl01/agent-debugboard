@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { vi } from "vitest";
 import { useBoard, type UseBoard } from "./useBoard";
@@ -7,11 +7,15 @@ const hoistedApiMocks = vi.hoisted(() => ({
   createLiveSession: vi.fn<typeof import("@/lib/api").createLiveSession>(),
   deleteLiveSession: vi.fn<typeof import("@/lib/api").deleteLiveSession>(),
   enterBootloader: vi.fn<typeof import("@/lib/api").enterBootloader>(),
+  rebootBoard: vi.fn<typeof import("@/lib/api").rebootBoard>(),
   getAdc: vi.fn<typeof import("@/lib/api").getAdc>(),
+  getPd: vi.fn<typeof import("@/lib/api").getPd>(),
   getStatus: vi.fn<typeof import("@/lib/api").getStatus>(),
+  getGpioLayout: vi.fn<typeof import("@/lib/api").getGpioLayout>(),
   liveWebSocketUrl: vi.fn<typeof import("@/lib/api").liveWebSocketUrl>(),
   setGpio: vi.fn<typeof import("@/lib/api").setGpio>(),
   setPower: vi.fn<typeof import("@/lib/api").setPower>(),
+  setPd: vi.fn<typeof import("@/lib/api").setPd>(),
   setSwitch: vi.fn<typeof import("@/lib/api").setSwitch>(),
 }));
 
@@ -137,7 +141,10 @@ export function setupUseBoardHarness(): void {
     connected: true,
   });
   apiMocks.deleteLiveSession.mockResolvedValue(undefined);
+  apiMocks.rebootBoard.mockResolvedValue(undefined);
   apiMocks.getAdc.mockResolvedValue({ readings: [] });
+  apiMocks.getPd.mockResolvedValue({ available: false, mode: 0, voltage_mv: 5000 });
+  apiMocks.getGpioLayout.mockResolvedValue({ view: "component-top", groups: [] });
   apiMocks.getStatus.mockResolvedValue({
     power_capture_protocol: "host-stream-v1",
     power_outputs: [],
@@ -190,7 +197,7 @@ export async function flushMicrotasks(): Promise<void> {
   }
 }
 
-export function renderBoard(): BoardView {
+export function renderBoard({ strictMode = false }: { strictMode?: boolean } = {}): BoardView {
   let current: UseBoard | null = null;
   const host = document.createElement("div");
   const root: Root = createRoot(host);
@@ -198,7 +205,7 @@ export function renderBoard(): BoardView {
     current = useBoard();
     return null;
   }
-  act(() => root.render(<Probe />));
+  act(() => root.render(strictMode ? <StrictMode><Probe /></StrictMode> : <Probe />));
   return {
     current: (): UseBoard => {
       if (current == null) throw new TypeError("useBoard did not render");

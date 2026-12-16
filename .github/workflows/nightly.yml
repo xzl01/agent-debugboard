@@ -3,7 +3,7 @@ name: Nightly Release
 on:
   push:
     branches:
-      - dev
+      - next
 
 permissions:
   contents: read
@@ -155,13 +155,18 @@ jobs:
       - name: Install wasm target
         run: rustup target add wasm32-unknown-unknown
       - name: Set up Zephyr workspace
-        uses: zephyrproject-rtos/action-zephyr-setup@66a907961072acaa85313d2e064e9f071141265a # v1
+        uses: zephyrproject-rtos/action-zephyr-setup@be8136a8bba01580485d98b7ad2d32477c36a49a # v1
         with:
           app-path: app
           toolchains: arm-zephyr-eabi
           sdk-version: "1.0.1"
       - name: Install MCUboot image tool dependencies
         run: python3 -m pip install -r bootloader/mcuboot/scripts/requirements.txt
+      - name: Install embedded Web compression tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zopfli
+          command -v zopfli
       - name: Verify nightly workflow contract
         working-directory: app
         run: |
@@ -175,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          west build -p always -b rpi_pico2/rp2350a/m33/mcuboot --sysbuild app/apps/radxa_linkr_debugger -d build/radxa_linkr_debugger
+          west build -p always -b rpi_pico2/rp2350a/m33_0/mcuboot --sysbuild app/apps/radxa_linkr_debugger -d build/radxa_linkr_debugger
           cp build/radxa_linkr_debugger/radxa-linkr-debugger-rp2350.uf2 release-assets/radxa-linkr-debugger-rp2350.uf2
           cp build/radxa_linkr_debugger/radxa_linkr_debugger/zephyr/zephyr.signed.bin release-assets/radxa-linkr-debugger-rp2350-ota.bin
           cp build/radxa_linkr_debugger/radxa_linkr_debugger/zephyr/zephyr.elf release-assets/radxa-linkr-debugger-rp2350.elf

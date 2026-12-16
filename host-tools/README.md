@@ -8,7 +8,7 @@ consistently to the Web UI and MCP clients:
 linkr-tray
     +-> desktop status icon when a graphical session is available
     +-> Web UI + board HTTP/WS gateway
-    +-> shared CH347F Serial Broker
+    +-> retained legacy CH347F Serial Broker (not MCU J4)
     +-> bounded raw UART RX archive on host disk
     +-> resident Streamable HTTP MCP at /mcp
 
@@ -28,9 +28,10 @@ npm --prefix web run build
 cargo run --manifest-path host-tools/Cargo.toml -- serve
 ```
 
-Open <http://127.0.0.1:8787/>. The Rust process talks directly to the debugger
-at `http://172.29.203.1`; the Node/Ruby USB-NCM forwarding workaround is
-not used.
+Open <http://127.0.0.1:8787/>. The Rust process talks directly to the debugger;
+pass `--board-url http://<board-ip>` when using the derived network identity
+(the board is `.1` of the host NCM `/30`). The Node/Ruby USB-NCM forwarding
+workaround is not used.
 
 Useful commands:
 
@@ -53,23 +54,32 @@ launch asks the headless daemon to release its Host and lock, then replaces it
 with one graphical Tray daemon. If an explicit standalone Host already owns the
 port, the graphical Tray adopts it without starting a competing Host and starts
 an in-process replacement only if that endpoint later disappears. Its icon
-follows the Web UI animation contract:
-Starting chases the
-four leaves over 1.2 seconds, Offline flashes all four over 1.2 seconds, and
-Ready keeps the leaves stable except for the lower-right Host Bridge UART
-heartbeat. In Ready, the upper-left, upper-right, and lower-left X leaves show
-the firmware-reported 5 V, 12 V, and 20 V rails; only the center diamond runs
-the 0.8-second board heartbeat. A binary Sigrok WebSocket session temporarily
-rotates the complete X at one revolution per 480 ms. The Host publishes both
+uses the same logo and state colors as the Web UI. Starting, Offline and the
+power leaves stay static; only the
+online center keeps its original 800 ms double pulse (bright 200 ms, dim 100 ms,
+bright 100 ms, dim 400 ms). This pulse means a recent board status probe
+succeeded, not independent proof of watchdog or electrical health. Unknown or
+offline board status stops the pulse immediately. State changes update the icon
+immediately. In Ready, the upper-left, upper-right, lower-right, and lower-left
+X leaves show the firmware-reported `5v_out`, `12v_out`, `vdd_5v`, and `20v_out`
+switch states, matching the Web logo. The lower-right leaf is not a UART or
+logging indicator. Capture activity does not overwrite these four power colors
+or change the center heartbeat cadence. Explicit output `state` is authoritative;
+the colors do not assert measured voltage. Identical consecutive visual states do not render
+or publish another icon. Failures for the same underlying status wait one second
+before retrying; heartbeat phase changes cannot bypass that delay. Linux uses one
+AppIndicator with a private, stable directory of immutable, bounded state PNGs.
+Heartbeat edges alternate existing icon names, rather than writing a new file or
+changing the desktop's icon-theme path. The Host publishes both
 the live session count and a bounded
 one-second activity latch in `/host/api/v1/status` under
 `activity.logic_analyzer_sessions` and `activity.logic_analyzer_active`, so a
 short capture still reaches the tray's 100 ms Host-activity probe without
 adding a firmware protocol field. Rail and board-heartbeat status are read
 directly from the configured firmware URL every 100 ms instead of passing
-through the Host gateway. A small internal wake pulse keeps these animations
-advancing when the Linux desktop is otherwise idle without adding status
-requests. Its menu opens the Web console and JSON status, restarts its
+through the Host gateway. These read-only probes are independent of icon
+publication; unchanged results do not refresh the desktop. Its menu opens the
+Web console and JSON status, restarts its
 in-process Host task, and shuts down the daemon on Quit. Desktop and Host
 output is retained at
 `$XDG_DATA_HOME/radxa-linkr-debugger/host.log` (defaulting to
@@ -110,10 +120,47 @@ safe for automatic replay; hardware-changing calls are never marked retryable.
 
 ## Compatibility boundary
 
-The Web Serial path remains available for a browser-owned UART. Bridge mode,
-MCP and other Agents share `linkr-serial-broker.v1`, so they can receive the
-same UART stream without opening competing OS handles. Write claims are short
-and operation-scoped.
+The embedded product terminal uses MCU `j4`; the optional Host's retained
+`/serial` endpoint and MCP serial tools instead use the legacy
+`linkr-serial-broker.v1` CH347 `uart0`/`uart1` channels. They are not aliases for
+J4. Write claims are short and operation-scoped. This change does not remove
+the Broker or introduce a legacy firmware compatibility promise.
+
+CH347 admission requires VID/PID `1a86:55de`, verified physical USB identity,
+and a complete, unique pair of CDC communication interfaces 0/2. Port-name
+suffixes and sorted indices are never used. Multiple devices require the
+optional `open.device_serial` selector; missing or ambiguous identity is an
+error, not a fallback. Native verification uses Linux sysfs, Windows
+SetupAPI/Configuration Manager physical-parent devnodes, and macOS IOKit
+physical-device ancestry. macOS CDC data interfaces and native dialin/callout
+aliases are normalized using OS metadata, not filenames. MCP
+`linkr_serial_connect` exposes the optional `device_serial` selector and forwards
+it to the Broker. It never bypasses identity checks.
+
+Broker output is bounded per peer: 64 queued messages plus one in-flight send,
+with a 256 KiB payload budget including that send. Nonblocking overflow cancels
+only the slow peer. Input messages/frames are limited to 64 KiB; the independent
+socket reader feeds a sequential executor with 16 queued commands plus one
+executing command, within a 256 KiB raw-message budget. It continues detecting
+disconnects during serial backpressure; EOF/Close cancels execution and releases
+the peer's subscriptions and claim.
+
+Serial write/drain has a cancellable 5-second deadline. A local adapter queries
+the driver's output queue without calling the serial library's synchronous
+`tcdrain`/blocking flush. `write_ack.completion=driver_queue_empty` means async
+writes completed and the driver queue was empty, **not** physical UART
+wire-complete. Failed writes may have sent a prefix and must not be automatically
+replayed. Failed opens leave idle reclamation intact.
+
+Managed shutdown closes admission before canceling Broker/proxy sockets and
+serial tasks, including late upgrades and blocked upstream I/O. It drains async
+tasks for 1 second, then aborts and joins them before closing ports/logs. HTTP
+drain is bounded concurrently; log waits are bounded separately (up to 4 seconds
+total cooperative shutdown). Old sockets cannot reopen channels after restart.
+See [the serial transport contract](../docs/reference/serial-broker.md#retained-legacy-host-broker-not-j4)
+for selectors, failure semantics, and OS-worker limitations. Host regressions
+use mock USB inventories, loopback sockets, and Unix virtual serial ports;
+they do not establish hardware compatibility or HIL acceptance.
 
 The former Node gateway and MCP adapter have been removed. New integrations
 should invoke `linkr-host`.

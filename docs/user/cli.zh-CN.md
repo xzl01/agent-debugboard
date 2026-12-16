@@ -3,31 +3,74 @@
 [English](cli.md)
 
 `radxa-linkr-debuggerctl` 通过 USB NCM 与调试板通信。release 安装包还会提供
-指向同一可执行文件的 `rdb` 链接，因此两个名称接受完全相同的命令。板子运行
-DHCPv4 server，主机会自动获取兼容地址。默认设备 URL 为
-`http://172.29.203.1`，仅在需要覆盖时才传 `--url`。
+指向同一可执行文件的 `rdb` 链接，因此两个名称接受完全相同的命令。下文示例省略
+连接选项。URL 优先级为显式 `--url` / `--addr` / `--port` >
+`LINKR_BOARD_URL` > 自动发现 > 报错。未显式指定 URL、也未设置环境变量 URL 时，
+仅发现唯一已验证设备才自动选中；没有已验证设备时返回 `device_not_found`，
+有多个时返回 `multiple_devices`，必须用 `--url http://<板卡 IP>` 指定设备。
 
-安装统一桌面栈后，运行 CLI/TUI 只会在后台启动一个 `linkr-tray` 守护；
-Tray 与 Host 服务位于同一进程。使用 `-d` / `--desktop` 可只启动桌面启动器
-和后台守护后退出，CLI 退出后守护仍常驻。没有 `DISPLAY` /
-`WAYLAND_DISPLAY`，或 GTK 已加载但 Tray 找不到 AppIndicator 实现时，CLI
-会把同一二进制改以 `--headless` 模式启动。Linux 的 `linkr-tray` 可执行文件
-本身仍依赖 GTK loader；完全未安装 GTK 的最小系统应直接运行 `linkr-host serve`。
-桌面组件缺失时普通 CLI/TUI 仍继续工作，只有显式 `-d` 把启动失败视为错误。
-仅在明确不需要尝试任何后台 Host 时设置 `LINKR_SKIP_DESKTOP=1`。之后恢复图形环境时，再运行 CLI/TUI 或 `-d`
-会让 headless 守护优雅退出并由单个图形 Tray 守护接管，不会同时保留两套进程。
-桌面栈启动失败时，CLI 会把守护与 Host 的
-启动输出写入并指向
+命令参数和输入文件在设备发现或桌面启动前完成本地校验。自动发现的 HTTP 与
+ADC Recorder WebSocket 连接均保留选定的本机 IPv4 地址，不使用代理或跟随
+重定向。显式指定 URL 的 Recorder WebSocket 同样拒绝重定向；显式 HTTP URL
+仍保留原有客户端策略。
+
+板子运行 DHCPv4 server，主机会自动获取兼容地址。每块板首次启动会派生并持久化
+唯一的私有 `/30` 与 MAC。主机 NCM 地址是该网络中的 `.2`，板卡是同一 `/30`
+的 `.1`。CDC shell 的 `ip` 命令也会打印板卡 URL。
+
+安装统一桌面栈后，CLI/TUI 板命令会先解析出唯一板卡目标，再启动
+`linkr-tray`，并通过 `--board-url` 把解析出的同一个 URL 显式传给 Tray；
+Tray 与 Host 服务位于同一守护进程。`-d` / `--desktop` 使用相同的
+显式参数、环境变量、唯一设备自动发现目标选择顺序，只启动桌面启动器和守护后退出，
+守护仍常驻。`--version`、`--help`、`discover` 和无效命令不会触发桌面自启。
+普通 CLI/TUI 在桌面启动失败时发出警告并继续板命令，只有显式 `-d` 把失败视为
+fatal。仅在明确不需要尝试任何后台 Host 时设置 `LINKR_SKIP_DESKTOP=1`。
+
+复用已有 Host 前会核对 `/host/api/v1/status` 的 `board_url`；只有 URL 相同才复用。
+URL 不同时，诊断会列出两个地址；CLI 不会静默切换、关闭已有 Host/Tray，也不会
+中断其共享会话。普通板命令仍会在警告后直接访问所选板卡，已有 Tray/Web UI 则
+保持原板卡；显式 `-d` 会失败。需要切换桌面服务时，先检查其他客户端，再退出
+现有 Radxa Linkr Tray（或停止手动启动的 `linkr-host` 服务），随后运行
+`radxa-linkr-debuggerctl --url http://<板卡 IP> --desktop`。
+
+没有 `DISPLAY` / `WAYLAND_DISPLAY`，或 GTK 已加载但 Tray 找不到 AppIndicator
+实现时，CLI 会把同一二进制改以 `--headless` 模式启动。之后恢复图形环境时，
+再运行 CLI/TUI 或 `-d` 会让 headless 守护优雅退出并由单个图形 Tray 守护接管，
+不会同时保留两套进程。Linux 的 `linkr-tray` 即使在 headless 模式也仍依赖
+GTK3 loader；完全未安装 GTK 的最小系统可直接运行
+`linkr-host serve --board-url http://<板卡 IP>`。standalone Host 不继承 CLI
+自动发现：跨进程只传解析后的 URL，不传自动发现 CLI 连接的本地源地址绑定、
+no-proxy 或 no-redirect 策略。
+
+桌面栈启动失败时，CLI 会把守护与 Host 的启动输出写入并指向
 `$XDG_DATA_HOME/radxa-linkr-debugger/host.log`；Linux 默认路径为
-`~/.local/share/radxa-linkr-debugger/host.log`。在 NixOS 源码树中直接运行
-图形 debug 二进制时，应从 `nix-shell` 内启动，以提供 Tray 所需的
-GTK 与 `libayatana-appindicator3`；headless 模式不会构造 AppIndicator UI，
-但 Linux 二进制仍需 GTK loader。
+`~/.local/share/radxa-linkr-debugger/host.log`。headless 模式不会构造
+AppIndicator UI。源码树开发时，CLI 按 `LINKR_TRAY_BIN`、packaged sibling、
+安装路径/PATH、源码树 debug 的顺序查找 Tray；Nix 包会设置 `LINKR_TRAY_BIN`
+指向已包装 Tray。在 NixOS 直接运行源码树 debug Tray 仍需提供 GTK3 与
+`libayatana-appindicator3` 的开发 shell，也可把 `LINKR_TRAY_BIN` 显式指向
+正确包装的可执行文件。
+
+该 daemon 仍包含 legacy CH347 `uart0`/`uart1` Serial Broker 与 MCP serial
+client；这些是等待单独移除的非 J4 兼容/测试夹具路径，不是生产目标终端。J4 应使用
+板载 xterm.js、MCU `serial.j4`、J4 CDC ACM 或 raw TCP 5555。
+
+`discover` 列出 USB-NCM 候选设备，支持 `--json` 与 `--timeout`。显式执行
+`discover` 时始终扫描本机接口，即使设置了 `--url` 或 `LINKR_BOARD_URL`。
+发现仅探测本机接口的 IPv4 `/30` 对端，并严格校验 `/api/v1/status` 的 `schema`、`ok`、
+`command`、`project` 后，才将候选视为已验证设备。
 
 ```sh
+# 列出 USB-NCM 候选设备，也可输出 JSON
+radxa-linkr-debuggerctl discover
+radxa-linkr-debuggerctl --json discover
+
 # 检查连接和板子健康状态
 radxa-linkr-debuggerctl doctor
 radxa-linkr-debuggerctl status
+
+# 发现多个设备时，显式选择板卡
+radxa-linkr-debuggerctl --url 'http://<板卡 IP>' status
 ```
 
 不带子命令运行会启动[交互式 TUI](tui.zh-CN.md)。以下所有子命令都在 CLI 模式下使用。
@@ -55,9 +98,25 @@ radxa-linkr-debuggerctl --json adc read
 radxa-linkr-debuggerctl --json gpio list
 ```
 
+
+## 网络身份
+
+```sh
+radxa-linkr-debuggerctl --url http://10.20.30.1 ip
+radxa-linkr-debuggerctl --url http://10.20.30.1 ip network 10.20.30.0/30
+radxa-linkr-debuggerctl --url http://10.20.30.1 ip mac 02:11:22:33:44:55
+radxa-linkr-debuggerctl --url http://10.20.30.1 --json ip
+```
+
+`ip` 输出持久化的 MAC、来源、私有 `/30`、板卡地址、DHCP 基址和板卡 URL。
+`network` 与 `mac` 修改由固件原子持久化。`net` 是 `ip` 的别名。非法 MAC、
+非私有或未对齐的 `/30` 会在本地被拒绝。修改网络后可能需要重新连接 USB NCM
+接口或重新获取主机 DHCP 租约；后续命令用 `--url` 指向新的板卡 URL。
+
 ## 电源
 
-三条可控电源轨：`12v_out`、`5v_out`、`20v_out`。板内 VDD_5V 电源轨在 CLI 和 TUI 中不可见。
+四条可控电源轨：`12v_out`、`5v_out`、`20v_out`、`vdd_5v`。其中 `vdd_5v`
+是辅助 5 V 电源轨，与其他输出一样通过 CLI 和 TUI 暴露。
 
 ```sh
 radxa-linkr-debuggerctl power set 12v_out on
@@ -65,6 +124,7 @@ radxa-linkr-debuggerctl power set 12v_out off
 radxa-linkr-debuggerctl power set 5v_out on
 radxa-linkr-debuggerctl power set 5v_out off
 radxa-linkr-debuggerctl power set 20v_out on
+radxa-linkr-debuggerctl power set vdd_5v on
 ```
 
 列出所有电源输出：
@@ -73,64 +133,75 @@ radxa-linkr-debuggerctl power set 20v_out on
 radxa-linkr-debuggerctl power list
 ```
 
-板内 VDD_5V 电源轨不会出现在 CLI 状态或电源控制中。
+## ADC（电流与电压监测）
 
-## ADC（电流监测）
-
-每条电源轨都有对应的电流传感通道。默认输出简洁（`5v_out=0.540000A`），加 `-v` 可看到 `signal`、`mv` 等原始 ADC 字段。
+四路 INA226 电流监测覆盖 `5v_out`、`12v_out`、`20v_out`、`vdd_5v`。
+`adc0` 是 PD 输入源侧通道：canonical 值是 Device Tree 按 R46/R47 分压还原的
+DC20V 源侧电压；`raw` 和 `mv` 仍是 ADC pad 诊断值。`adc1` 到 `adc3` 是 native
+pad 电压通道。默认输出简洁（`5v_out=0.540000A`），加 `-v` 可看到 `signal`、
+`source_voltage`、`pad_mv`、`raw` 等字段。
 
 ```sh
 radxa-linkr-debuggerctl adc read
 radxa-linkr-debuggerctl adc read 5v_out
-radxa-linkr-debuggerctl adc read 12v_out
+radxa-linkr-debuggerctl adc read vdd_5v
+radxa-linkr-debuggerctl adc read adc0
+radxa-linkr-debuggerctl adc read adc3
 ```
+
+CLI 直接展示固件 canonical 值，不做 `115/15`、校准表或零点修正。ADC0 未校准
+精度约为 2%；没有逐板校准时不得声称更高精度。
 
 ### 录制
 
 `adc record` 打开 websocket session 并将遥测数据写入文件：
 
 ```sh
-radxa-linkr-debuggerctl adc record /tmp/adc.ndjson 1000 --rate-hz 250
-radxa-linkr-debuggerctl adc record /tmp/adc.csv 1000 --rate-hz 250
+radxa-linkr-debuggerctl adc record /tmp/adc.ndjson 500
+radxa-linkr-debuggerctl adc record /tmp/adc.csv 500 --rate-hz 250
 ```
 
 - 输出格式由文件扩展名决定：`.ndjson` 或 `.csv`
-- 默认订阅速率为 1000 Hz；使用 `--rate-hz HZ` 指定更低速率
-- 请求速率高于 100 Hz 时固件使用 batch JSON；recorder 将每个设备样本展开为独立行
+- 默认订阅速率为 250 Hz；`--rate-hz HZ` 接受 `1..250`。CLI 和固件都会拒绝
+  更高速率，而不是静默截断
 - 每条输出记录包含主机接收时间戳和 `metadata.requested_rate_hz`
 - 设备时间保留在 `metadata.device_timing` 中
 - 采样环覆盖通过 `metadata.dropped_samples` 在首个受影响行报告
+- NDJSON 保留全部八个描述符；CSV 先写四路电流 rail，再追加
+  `adc0_voltage_uv` 到 `adc3_voltage_uv`。ADC0 是 canonical 源侧值，
+  ADC1-3 是 native pad 值；未知或不可用字段写为空单元格。
 
 ### JSON ADC 输出
 
-`--json adc read` 返回完整诊断链路：`raw`、`mv`、`current_ua`、`sensor_value` 和电源状态。主机 CLI 直接展示固件值，不做主机侧校准。
+`--json adc read` 返回固定八通道顺序的完整诊断链路：四路电流 rail 后接
+ADC0..ADC3。ADC0 的 canonical scalar 是源侧 DC20V，`raw`/`mv` 是 pad 诊断值；
+ADC1-3 是 native pad 电压。主机 CLI 直接展示固件值，不做主机侧校准或分压换算。
+PD 控制使用 `pd status`、`pd fixed MV` 和
+`pd pps MV`（整板上限 20 V）。
 
 ## Switch 路由
 
-三个物理信号路由切换器：
+x1.2 暴露两个固件 switch 控件：
 
 | Switch | 切换内容 | 可选值 |
 |--------|---------|--------|
 | `sd` | TF/SD 卡路径 | `target`、`usb-reader` |
-| `usb` | J12 下层 USB 设备在主机与目标板之间切换 | `pc`、`target` |
-| `vin` | CH347 VIO 电压 | `3.3v`、`1.8v` |
+| `tf_wp` | TF 写保护 | `writable`、`protected` |
 
 ```sh
 radxa-linkr-debuggerctl switch list
 radxa-linkr-debuggerctl switch get sd
 radxa-linkr-debuggerctl switch route sd usb-reader
-radxa-linkr-debuggerctl switch route usb target --confirm
-radxa-linkr-debuggerctl switch route usb pc --confirm
+radxa-linkr-debuggerctl switch route tf_wp protected
 ```
 
-USB 和 VIN 路由需要 `--confirm`，因为它们有可见的硬件副作用。VIN 启动默认 3.3V。切换到 1.8V 属于专家操作——先确认目标板支持 1.8V 信号电平，并连接 VIO 物理测量设备。
-
-对于 `switch usb`，J12 上层连接目标板，下层插入待切换 USB 设备。`pc` 路由把
-该设备连接到 J15 所接主机；`target` 路由把该设备连接到 J12 上层所接目标板。
+x1.2 没有 USB 或 VIN/VIO 路由。`/switch/usb` 返回 HTTP 404；`vdd_5v` 是独立
+power output。
 
 ## GPIO
 
-安全 GPIO 支持三种命名：`GP13`（标准）、`13`（原始引脚号）、`CON_MAS`（板级 note）。CLI 同时显示 `GPxx` 和 note。
+11 个 safe GPIO 包含普通直连 GP5/GP6 和仅输入 GP29。命名支持 `GP13`（标准）、
+`13`（原始引脚号）、`CON_MAS`（板级 note）。CLI 同时显示 `GPxx` 和 note。
 
 ```sh
 radxa-linkr-debuggerctl gpio list
@@ -141,7 +212,10 @@ radxa-linkr-debuggerctl gpio input GP13
 
 ## 自动化测试脚本
 
-`test run` 执行 `linkr-test.v1` NDJSON 脚本。`--serial` 保留为 `--serial-uart0` 的兼容别名；脚本包含 UART1 步骤时必须用 `--serial-uart1` 明确指定设备路径，UART1 不会被静默路由到 UART0。`--output` 会将结果写入文件，扩展名决定格式：`.json`、`.csv` 或 `.ndjson`，其他扩展名默认使用 JSON。
+`test run` 执行 `linkr-test.v1` NDJSON 脚本。其 `--serial` / `--serial-uart0` /
+`--serial-uart1` 是保留的 generic legacy 双 UART/CH347 测试夹具，不选择 MCU J4，
+不建议操作员用于 J4。在该 legacy runner 内，UART1 仍必须显式指定设备路径，绝不
+静默路由到 UART0。`--output` 按 `.json`、`.csv`、`.ndjson` 扩展名选择格式。
 
 ```sh
 radxa-linkr-debuggerctl test run startup.ndjson --serial /dev/tty.usbserial-1234
@@ -161,35 +235,50 @@ radxa-linkr-debuggerctl test run startup.ndjson --output startup-report.json
 {"id":"boot-loop","type":"loop","params":{"count":3,"steps":[{"id":"cycle-off","type":"power_off","params":{"rail":"5v_out"}},{"id":"settle","type":"delay","params":{"ms":1000}},{"id":"cycle-on","type":"power_on","params":{"rail":"5v_out"}}]}}
 ```
 
-## 任务（固件目录与保存的请求序列）
+## 重启与 BOOTSEL
 
-内置自动化任务全部来自固件拥有的不可变目录 `GET /api/v1/tasks/catalog`。
-CLI 自身不保存任何恢复配方：每条 rail、GPIO、电平、等待与 cleanup 步骤都
-由固件目录提供。当前目录固定包含六个 MASKROM/EDL 配方，分别覆盖模式与
-`5v_out`、`12v_out`、`20v_out` 的组合：
+`reboot` 与 `bootloader` 是两个独立操作：
 
-```text
-builtin/maskrom/5v_out     builtin/edl/5v_out
-builtin/maskrom/12v_out    builtin/edl/12v_out
-builtin/maskrom/20v_out    builtin/edl/20v_out
+```sh
+# 正常冷重启；响应后 250 ms 执行，绝不进入 ROM BOOTSEL
+radxa-linkr-debuggerctl reboot
+
+# 显式进入 ROM BOOTSEL；只刷合成完整 UF2
+radxa-linkr-debuggerctl bootloader
 ```
 
-built-in 不占用固件任务槽，也不会通过 `/api/v1/tasks` 读取、写入或删除；
-它们由通用任务 runner 派发，每条记录就是普通的 `gpio` 或 `power` PUT。
+`reboot` 发送 `POST /api/v1/reboot`，通过正常 JSON envelope 返回
+`command: "reboot"`，等待 250 ms 后执行正常冷重启。reboot 动作本身绝不请求
+ROM BOOTSEL，也不会枚举为 `RPI` 大容量存储设备；如果复位期间一直按住物理
+BOOTSEL 按键，则由 ROM 单独决定进入 BOOTSEL。未被已保存 v1 配置快照恢复的
+电源轨回到各自的 boot-off 默认状态。板子恢复后必须重新设置并验证电源轨与 PD。
 
-同一个合并列表还包括显式保存在调试板 flash `linkr/task/tasks` 键下的
-任务 blob。固件只校验和保存 blob，不负责执行；CLI 通过
-`GET /api/v1/tasks` 取回已存任务，在本地解析并按顺序派发。`wait_ms` 只在
-成功请求后由客户端 sleep，不会进入控制端点。built-in 与 stored task 都
-在首次失败时停止，失败或部分取消的 built-in 随后执行目录声明的 cleanup
-序列；CLI 不推断也不硬编码任何 cleanup。stored task 不推断 cleanup。
-built-in 成功结束时所选电源轨保持开启。该流程与进入调试板 RP2350
-BOOTSEL 的 `bootloader` 无关。
+`bootloader` 发送 `POST /api/v1/bootloader`，是唯一请求 ROM USB boot 路径的
+CLI 命令。ROM BOOTSEL 只能使用合成完整 `radxa-linkr-debugger-rp2350.uf2`；
+仅含应用固件的 `zephyr.uf2` 不包含 MCUboot，绝不能用于 ROM BOOTSEL。
 
-固件目录接口不可用时，`task list` 仍然展示 stored task，同时返回结构化的
-`catalog_error` 与 `catalog_available:false`；任何 `task run builtin/...`
-调用都会返回 `catalog_unavailable`，不会回退到被 shadow 的 stored task。
-stored task 在目录不可用期间仍可正常工作。
+仅通过 CDC ACM shell 操作时，重启与 ROM BOOTSEL 的命令是 `reboot` 和
+`bootloader`。`reboot` 打印正常重启提示且不进入 BOOTSEL；`bootloader` 打印
+BOOTSEL 提示。
+
+物理 BOOTSEL 按键语义不同：固件运行中长按 3 秒后释放才请求正常重启；
+短按不动作；一直按住不释放不会复位；复位或上电时按住则由 RP2350 ROM
+采样并进入 ROM BOOTSEL。按键由固件线程轮询，无法恢复完全卡死的核心；
+该情况下硬件 watchdog 仍是兜底路径。TUI 中选中 **System / Reboot** 行并确认
+即可请求正常重启；TUI 不提供 BOOTSEL 行或直接按键。需要 ROM BOOTSEL 时使用
+独立的 CLI `bootloader` 命令或 Web **Enter BOOTSEL** 卡片。详见
+[TUI 指南](tui.zh-CN.md) 与 [Web UI 指南](webui.zh-CN.md)。
+
+## 任务（固件目录与 task-v2 存储）
+
+内置自动化任务来自固件拥有的不可变目录 `GET /api/v1/tasks/catalog`。CLI 不保存
+恢复配方：rail、GPIO、极性、等待和 cleanup 全部来自目录。当前目录始终提供六条
+MASKROM/EDL 配方，覆盖两种模式和 `5v_out`/`12v_out`/`20v_out` 三个 rail。
+
+Stored task 位于独立的四槽 task-v2 store。板子为每个任务保存最多 4000 字节的
+exact canonical `linkr-test.v1` source 和最多 4000 字节的 `linkr-task.v1`
+deployment IR。Store 有独立 UUID、uint64 revision、catalog fingerprint 和
+SHA-256 source/IR digest。Built-in 不占槽，也不出现在 stored metadata 中。
 
 ```sh
 # 列出合并后的固件目录（built-in 与 stored）
@@ -198,63 +287,63 @@ radxa-linkr-debuggerctl task list
 # 直接运行内置任务，不写入固件 flash
 radxa-linkr-debuggerctl task run builtin/maskrom/12v_out --confirm
 
-# 把本地文件里的 linkr-task.v1 blob 写入板子
+# 把 one-task IR 文件写成 IR-only board task
 radxa-linkr-debuggerctl task store my-task.ndjson my-task-id
 
-# 执行已存储任务：CLI 取回 blob 并按顺序派发记录
-radxa-linkr-debuggerctl task run my-task-id --confirm
+# 导入完整 linkr-task.v1 IR 集，替换全部 board task
+radxa-linkr-debuggerctl task import all-tasks.ndjson
 
-# 清除全部已存储任务
+# 导出 exact full IR set
+radxa-linkr-debuggerctl task export all-tasks.ndjson
+
+# 导出 board-backed exact source（存在时）
+radxa-linkr-debuggerctl task source my-task-id my-task.linkr-test.ndjson
+
+# 原子删除单个任务或清空全部任务
+radxa-linkr-debuggerctl task delete my-task-id
 radxa-linkr-debuggerctl task clear
+
+# 执行 stored task：CLI 取回 IR 并按顺序派发记录
+radxa-linkr-debuggerctl task run my-task-id --confirm
 ```
 
-保存记录规则——每条记录都是对 `/api/v1/power/`、`/api/v1/gpio/` 或
-`/api/v1/switch/` 白名单下某路径的单条 `PUT`，附 JSON 字符串形式的
-`body` 以及可选的整数 `wait_ms`（范围 `0..60000`）。blob 始终以
-`# linkr-task.v1` 开头，每个任务用 `# task <id>` 标记，blob 上限为
-4096 字节，最多 4 个任务、每个任务最多 32 条记录。任何越界、不在白名单
-内的路径、JSON body 非法或方法不是 `PUT` 的记录，都会在写入前被
-`invalid_blob` 拒绝，从而保证下一次 `GET /api/v1/tasks` 返回的内容
-与存储内容逐字节相等。
+`task store` 接受 canonical `linkr-test.v1` workflow source 或 one-task
+`linkr-task.v1` IR，并在本地编译/规范化。当前 CLI 不发送 source payload，因此
+board task 是 **IR-only**。需要 board-backed 无损 source 时使用 Web workflow
+editor。`task source` 只对通过 source-bearing Web/API upsert 写入的任务成功；
+否则返回 `task_source_absent`。`task import` 只接受 full-set IR，只有同 ID 且
+task-IR digest 未变时才保留 source。`task export` 写出 exact full IR set，并报告
+full-IR digest。
 
-执行行为——`task run <task-id> --confirm` 采用 fail-closed 契约：缺少
-`--confirm` 时在任何板卡请求前返回 `confirmation_required`。确认后首先
-通过 `GET /api/v1/tasks/catalog` 取回固件目录，并先于任何 stored task
-解析 built-in；若目录不可用且目标 id 以 `builtin/` 开头，CLI 直接返回
-`catalog_unavailable`，不会回退到被 shadow 的 stored task。命中 built-in
-时直接执行且不访问 `/api/v1/tasks`，否则通过 `GET /api/v1/tasks` 下载
-当前 blob，按 id 选中 stored task，再通过普通 HTTP API 按顺序派发每条
-`PUT` 记录。记录之间，客户端**仅在响应成功之后**按记录的 `wait_ms` sleep。
-失败（例如引脚未知或返回 4xx）会立即停止：失败之后的记录**不会**再派发，
-CLI 以非零状态退出。JSON 失败字段使用 `error.record_index`（1-based）
-和 `error.path`（`error` 对象下 snake_case）；非 JSON 失败把
-`task record <n> path "<path>" failed: <message>` 写到 stderr。每条
-请求的 wire `body` 都是存储记录的 `body` 字段原文；`wait_ms` 永远不会到达
-固件。若已存任务使用固件目录声明的 built-in ID，`task list` 会把它标记
-为被遮蔽，`task run` 选择不可变的 built-in；`task clear` 仍会删除该
-stored entry，但不会影响目录条目。JSON 列表的 `task_count` 是合并后的
-可见数量，`stored_task_count` 单独报告固件条目数，每行带 `source`，
-并附 `catalog_available` 与 `catalog_error` 报告目录获取结果。
-Ctrl+C 会在请求之间或 `wait_ms` 期间协作取消。built-in cleanup 来自目录
-声明，作为主失败/取消之外的独立结果报告，cleanup 失败不会覆盖主错误；
-首条请求前取消不执行 cleanup。
+Task-v2 store 只有四个 slot，source/full-IR 上限均为 4000 字节。Mutation 携带
+当前 revision 与 catalog fingerprint；陈旧值返回冲突且零写入。`task clear` 保持
+store UUID，不改变实时硬件。Task 写入只有 JSON/base64 mutation；CLI 不会发送 blob
+upload 或 per-ID write/delete 请求。已移除的
+`linkr/task/tasks` Settings blob 不读取、不迁移。
 
-开机行为——固件**不再**存储或执行任何开机任务。已存任务保持静默，
-直到 CLI 或 Web UI 显式运行它们。旧开发期数据（旧任务存储标记或
-settings key 下写入的任何内容）由新版契约定向失效：新版本固定为
-`# linkr-task.v1` 标记与 `linkr/task/tasks` 键。没有迁移、没有读取
-别名、也没有针对陈旧条目的复位路径；仍持有旧数据的板子只会显示空
-任务契约。
+`task list` 的文本输出还会打印 `storage` 行（NVS 已用/可用、任务字节数、预留和
+`save_allowed`）；JSON 输出保留固件的 `storage` 对象。`task list` 合并不可变
+built-in 与 task-v2 metadata。每行显示
+`source=builtin|stored`、request count 和
+`lossless-source=present|absent|unavailable`。Built-in 没有无损 workflow source；
+IR-only stored task 明确为 `absent`。catalog 端点失败时 stored task 仍可见，并带
+结构化 `catalog_error` 与 `catalog_available:false`；请求 `builtin/...` 返回
+`catalog_unavailable`，不回退到 stored task。
 
-```text
-GET    /api/v1/tasks
-PUT    /api/v1/tasks
-DELETE /api/v1/tasks
-```
+执行行为——`task run <task-id> --confirm` 采用 fail-closed 契约：缺少 `--confirm`
+时在任何板卡请求前返回 `confirmation_required`。确认后先取固件目录并优先解析
+built-in；命中 built-in 时不读取 task-v2 metadata。否则 CLI 下载
+`/api/v1/tasks/ir`，按 id 选中 task，再通过公共 HTTP API 顺序派发每条 `PUT`。
+记录之间仅在响应成功之后按 `wait_ms` sleep。失败立即停止，后续记录不再派发。
+JSON 失败字段为 `error.record_index`（1-based）和 `error.path`；非 JSON 失败写
+`task record <n> path "<path>" failed: <message>` 到 stderr。wire `body` 是存储
+记录的 `body` 原文，`wait_ms` 永不发送给板子。Ctrl+C 在请求之间或 `wait_ms`
+期间协作取消。Built-in cleanup 来自目录，独立于主失败/取消报告；cleanup 失败
+不覆盖主错误。首条请求前取消不执行 cleanup。
 
-固件目录中的 built-in 属于固件镜像，因此执行 `task clear` 后仍然存在。
-显式保存的自定义任务通过 `linkr/task/tasks` 键跨普通重启与 combined-UF2
-恢复保留，直到 `task clear` 删除；清除 stored task 不改变当前硬件状态。
+开机行为——固件永不在 boot 时存储、执行或播种任务。Stored task 保持静默，直到
+CLI 或 Web UI 显式运行。旧 `linkr/task/tasks` blob 没有迁移、读取别名或自动
+reset。
 
 ### CDC 串口 fallback
 
@@ -269,14 +358,15 @@ linkr-debugger:~$ task clear
 task clear ok
 ```
 
-`task show` 输出一行，包含 `available`（固件 Settings+NVS 后端是否
+`task show` 输出一行，包含 `available`（task-v2 NVS 后端是否
 可达）和 `task_count`。`task clear` 先获取 capture 仲裁器，再获取
 flash 仲裁器；如有任一处于忙状态（live capture 或 OTA 正在进行），
 它返回 `task clear error=busy` 并以 `-EBUSY` 退出，**不会**删除
-已存 blob。清除成功时输出 `task clear ok` 并以 0 退出。后端错误
+已存任务。清除成功时输出 `task clear ok` 并以 0 退出。后端错误
 （忙路径之后）则输出 `task clear error=storage_error` 并以 `-EIO`
-退出。CDC shell 使用与 HTTP 层相同的固件枚举 ID，**不**维护主机
-侧目录。这是 HTTP 或 WS 卡死时的 fallback，不改变 HTTP/CLI 表面。
+退出。CDC 表面只提供 show/clear，不运行、导入、导出或删除单个任务，
+也**不**维护主机侧目录。这是 HTTP 或 WS 卡死时的 fallback，不改变
+HTTP/CLI 表面。
 
 ## Watchdog
 

@@ -1,1023 +1,514 @@
-import {
-  forwardRef,
-  useEffect,
-  useImperativeHandle,
-  useRef,
-  useState,
-} from "react";
-import type {
-  MouseEvent as ReactMouseEvent,
-} from "react";
-import {
-  Copy,
-  Download,
-  Maximize2,
-  Minus,
-  Plug,
-  Plus,
-  Trash2,
-  Usb,
-} from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Copy, Download, Maximize2, Minus, Plus, Settings2, Trash2 } from "lucide-react";
 import type { Terminal as XTerm } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import {
-  parseSerialBrokerServerFrame,
-  serialBrokerClaimRequest,
-  serialBrokerCloseRequest,
-  serialBrokerOpenRequest,
-  serialBrokerReleaseRequest,
-  serialBrokerWriteRequest,
-  type SerialBrokerFrame,
-} from "../../scripts/serial-broker-protocol.mjs";
 import { Button } from "./ui";
 import { useI18n } from "@/lib/i18n";
-import {
-  appendSerialLogChunk,
-  clearSerialLog,
-  readSerialLog,
-  SERIAL_LOG_RESTORE_BYTES,
-  serialLogFilename,
-} from "@/lib/serialLogCache";
-import {
-  isLinuxSerialHost,
-  LINUX_SERIAL_PERMISSION_COMMAND,
-  shouldShowLinuxSerialPermissionHelp,
-} from "@/lib/serialPermissions";
-import {
-  DEFAULT_SERIAL_LINE_ENDING,
-  normalizeSerialTerminalInput,
-  type SerialLineEnding,
-} from "@/lib/serialInput";
+import { useJ4SerialSnapshot } from "@/lib/j4SerialReact";
+import { j4ConnectionState, type J4SerialSession, type J4SerialSessionSnapshot } from "@/lib/j4SerialSession";
+import { J4_SERIAL_BAUD_MIN, J4_SERIAL_BAUD_MAX, J4_SERIAL_BAUD_RATES, isJ4SerialBaudRate, type J4SerialConfig } from "@/lib/j4SerialProtocol";
+import { DEFAULT_SERIAL_LINE_ENDING, normalizeSerialTerminalInput, type SerialLineEnding } from "@/lib/serialInput";
 import { terminalFontFamilyFromRoot } from "@/lib/terminalFont";
 import { resolveTerminalTheme } from "@/lib/terminalTheme";
-import { downloadBlob, formatBytes } from "@/lib/utils";
+import { formatBytes } from "@/lib/utils";
 
-const BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000];
-const BRIDGE_PORT = 8787;
-const MIN_FONT_SIZE = 10;
-const MAX_FONT_SIZE = 20;
-const LOG_FLUSH_INTERVAL_MS = 100;
-const LOG_FLUSH_CHARS = 64 * 1024;
-const LOG_CACHE_RETRY_BASE_MS = 1000;
-const LOG_CACHE_RETRY_MAX_MS = 60_000;
-const RX_COUNTER_INTERVAL_MS = 250;
-const ACTIVITY_PULSE_INTERVAL_MS = 620;
-const TERMINAL_RENDER_CHUNK_CHARS = 64 * 1024;
-const TERMINAL_RENDER_BUFFER_CHARS = 1024 * 1024;
-const BROKER_WRITE_TIMEOUT_MS = 5_000;
-const BROKER_CLOSE_TIMEOUT_MS = 750;
+const LOG_LIMIT = 1024 * 1024;
+const OUTPUT_LIMIT = 64 * 1024;
+const iconClass = "grid h-10 w-10 shrink-0 place-items-center rounded-md text-ink-dim transition-colors hover:bg-panel2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 disabled:opacity-30";
+const selectClass = "h-10 min-w-0 rounded-md border border-line/70 bg-panel px-2 text-xs text-ink outline-none focus-visible:ring-2 focus-visible:ring-brand/40 disabled:opacity-50";
+type SerialConfigDraft = Omit<J4SerialConfig, "baud"> & { baud: string };
 
-export type SerialChannelId = "uart0" | "uart1";
-export type SerialConnectionSource = "webserial" | "bridge" | null;
-type Source = SerialConnectionSource;
-type LineEnding = SerialLineEnding;
-type BrokerPendingRequest = {
-  resolve: (frame: SerialBrokerFrame) => void;
-  reject: (error: Error) => void;
-  timer: number;
-};
-
-export interface SerialChannelStatus {
-  connected: boolean;
-  connecting: boolean;
-  automationActive: boolean;
-  brokerWriteLocked: boolean;
-  source: Source;
-  portInfo: string;
-  baud: number;
-  lineEnding: SerialLineEnding;
-  rxBytes: number;
-  txBytes: number;
+function terminalInputPolicy(current: J4SerialSessionSnapshot) {
+  const manual = j4ConnectionState(current) === "ready" && !current.backpressure && !current.automationActive;
+  return { manual, responder: current.serial?.terminal_responder === true && !current.serial.dtr };
 }
 
-export function isSerialDisconnectBlocked(
-  status: Pick<SerialChannelStatus, "automationActive" | "connecting">
-): boolean {
-  return status.automationActive || status.connecting;
+function terminalFontReady(fontFamily: string, fontSize: number): Promise<void> | null {
+  const fonts = document.fonts;
+  if (!fonts) return null;
+  const descriptor = `${fontSize}px ${fontFamily}`;
+  try {
+    if (fonts.status === "loaded" && fonts.check?.(descriptor, "W")) return null;
+    // Request the actual terminal face before open() measures and caches W.
+    // Missing webfonts must settle on the configured fallback, not block RX.
+    return Promise.resolve(fonts.load?.(descriptor, "W")).catch(() => undefined)
+      .then(() => fonts.ready).then(() => undefined, () => undefined);
+  } catch {
+    return null; // Unsupported FontFaceSet API or invalid/unavailable face.
+  }
 }
 
-export interface SerialChannelHandle {
-  isConnected: () => boolean;
-  isAutomationActive: () => boolean;
-  connectWebSerial: () => Promise<void>;
-  connectBridge: () => void;
-  disconnect: () => Promise<void>;
-  clear: () => void;
-  write: (data: string) => Promise<void>;
-  setAutomationActive: (active: boolean) => void;
-  subscribe: (listener: (text: string, receivedAtMs: number) => void) => () => void;
-}
-
-export const SerialTerminalPane = forwardRef<SerialChannelHandle, {
-  channel: SerialChannelId;
-  visible: boolean;
-  compact: boolean;
+export function SerialTerminalPane({ session, fillHeight = false }: {
+  session: J4SerialSession;
   fillHeight?: boolean;
-  webSerialSupported: boolean;
-  requestPort: (channel: SerialChannelId) => Promise<SerialPort>;
-  releasePort: (channel: SerialChannelId, port: SerialPort, physicalDisconnect: boolean) => void;
-  onStatus: (channel: SerialChannelId, status: SerialChannelStatus) => void;
-  onOpenWebSerialSetup: (event: ReactMouseEvent<HTMLButtonElement>) => void;
-}>(function SerialTerminalPane({
-  channel,
-  visible,
-  compact,
-  fillHeight = false,
-  webSerialSupported,
-  requestPort,
-  releasePort,
-  onStatus,
-  onOpenWebSerialSetup,
-}, ref) {
+}) {
   const { t } = useI18n();
-  const [source, setSource] = useState<Source>(null);
-  const [connecting, setConnecting] = useState(false);
-  const [baud, setBaud] = useState(115200);
+  const snapshot = useJ4SerialSnapshot(session);
+  const automationActive = snapshot.automationActive;
   const [fontSize, setFontSize] = useState(13);
-  const [lineEnding, setLineEnding] = useState<LineEnding>(DEFAULT_SERIAL_LINE_ENDING);
-  const [portInfo, setPortInfo] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [rxBytes, setRxBytes] = useState(0);
-  const [txBytes, setTxBytes] = useState(0);
-  const [activityPulse, setActivityPulse] = useState(0);
-  const [automationActive, setAutomationActive] = useState(false);
-  const [brokerWriteLocked, setBrokerWriteLocked] = useState(false);
-  const [cachedLogBytes, setCachedLogBytes] = useState(0);
-  const [logCacheError, setLogCacheError] = useState<string | null>(null);
-  const [showLinuxSerialHelp, setShowLinuxSerialHelp] = useState(false);
-  const [serialFixCopyState, setSerialFixCopyState] = useState<"idle" | "copied" | "failed">("idle");
-
-  const sourceRef = useRef<Source>(null);
-  const portRef = useRef<SerialPort | null>(null);
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
-  const readTaskRef = useRef<Promise<void> | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-  const terminalPanelRef = useRef<HTMLDivElement | null>(null);
-  const terminalHostRef = useRef<HTMLDivElement | null>(null);
+  const [lineEnding, setLineEnding] = useState<SerialLineEnding>(DEFAULT_SERIAL_LINE_ENDING);
+  const [showConfig, setShowConfig] = useState(false);
+  const [draft, setDraft] = useState<SerialConfigDraft | null>(null);
+  const baudPresetsId = useId();
+  const baudErrorId = useId();
+  const baudValid = draft !== null && draft.baud.trim() !== "" && isJ4SerialBaudRate(Number(draft.baud));
+  const [logBytes, setLogBytes] = useState(0);
+  const [localDropped, setLocalDropped] = useState(0);
+  const [terminalVersion, setTerminalVersion] = useState(0);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
   const termRef = useRef<XTerm | null>(null);
-  const fitAddonRef = useRef<FitAddon | null>(null);
-  const pendingOutputChunksRef = useRef<string[]>([]);
-  const pendingOutputCharsRef = useRef(0);
-  const terminalRenderFrameRef = useRef<number | null>(null);
-  const visibleRef = useRef(visible);
-  const totalRxBytesRef = useRef(0);
-  const rxCounterTimerRef = useRef<number | null>(null);
-  const receiveListenersRef = useRef(new Set<(text: string, receivedAtMs: number) => void>());
-  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const writeGenerationRef = useRef(0);
-  const automationActiveRef = useRef(false);
-  const brokerWriteLockedRef = useRef(false);
-  const brokerClientIdRef = useRef<string | null>(null);
-  const brokerPendingRequestsRef = useRef(new Map<string, BrokerPendingRequest>());
-  const lineEndingRef = useRef<LineEnding>(lineEnding);
-  const activityCountersRef = useRef({ rxBytes: 0, txBytes: 0 });
-  const lastActivityPulseAtRef = useRef(0);
-  const pendingLogRef = useRef("");
-  const logFlushTimerRef = useRef<number | null>(null);
-  const logWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const logCacheGenerationRef = useRef(0);
-  const logCacheFailureCountRef = useRef(0);
-  const logCacheRetryAfterRef = useRef(0);
+  const scheduleFitRef = useRef<(() => void) | null>(null);
+  const lineEndingRef = useRef(lineEnding);
+  const fontSizeRef = useRef(fontSize);
+  fontSizeRef.current = fontSize;
+  const aliveRef = useRef(true);
+  const generationRef = useRef<number | null>(null);
+  const responderRef = useRef(false);
+  const enabledResponderRef = useRef(false);
+  const promotionRef = useRef<{ chunks: Uint8Array[]; size: number } | null>(null);
+  const renderEpochRef = useRef(0);
+  const logRef = useRef<Uint8Array[]>([]);
+  const logSizeRef = useRef(0);
+  const outputRef = useRef<Uint8Array[]>([]);
+  const outputSizeRef = useRef(0);
+  const outputBusyRef = useRef(false);
+  const renderFrameRef = useRef<number | null>(null);
 
-  function reportLogCacheError(reason: unknown) {
-    setLogCacheError(reason instanceof Error ? reason.message : String(reason));
-  }
+  const syncInputState = () => {
+    const term = termRef.current;
+    if (!term) return;
+    const policy = terminalInputPolicy(session.getState());
+    const automatic = policy.responder && enabledResponderRef.current && !promotionRef.current;
+    term.options.disableStdin = !policy.manual || !automatic;
+    // xterm mirrors disableStdin to textarea.readOnly. Passive manual input and
+    // browser IME must remain editable despite the automatic-response gate.
+    if (term.textarea) term.textarea.readOnly = !policy.manual;
+    term.options.cursorBlink = policy.manual;
+  };
 
-  function recordLogCacheFailure(reason: unknown, updateState: boolean) {
-    const failureCount = Math.min(logCacheFailureCountRef.current + 1, 16);
-    logCacheFailureCountRef.current = failureCount;
-    logCacheRetryAfterRef.current = Date.now() + Math.min(
-      LOG_CACHE_RETRY_BASE_MS * (2 ** (failureCount - 1)),
-      LOG_CACHE_RETRY_MAX_MS
-    );
-    pendingLogRef.current = "";
-    if (updateState) reportLogCacheError(reason);
-  }
-
-  function resetLogCacheFailure(updateState: boolean) {
-    logCacheFailureCountRef.current = 0;
-    logCacheRetryAfterRef.current = 0;
-    if (updateState) setLogCacheError(null);
-  }
-
-  function flushLogCache(updateState = true): Promise<void> {
-    if (logFlushTimerRef.current != null) {
-      window.clearTimeout(logFlushTimerRef.current);
-      logFlushTimerRef.current = null;
-    }
-    const text = pendingLogRef.current;
-    pendingLogRef.current = "";
-    if (!text) return logWriteQueueRef.current;
-
-    const generation = logCacheGenerationRef.current;
-    const operation = logWriteQueueRef.current
-      .then(() => {
-        if (Date.now() < logCacheRetryAfterRef.current) return undefined;
-        return appendSerialLogChunk(channel, text);
-      })
-      .then((totalBytes) => {
-        if (totalBytes == null) return;
-        resetLogCacheFailure(updateState && generation === logCacheGenerationRef.current);
-        if (updateState && generation === logCacheGenerationRef.current) {
-          setCachedLogBytes(totalBytes);
+  const scheduleOutput = () => {
+    const term = termRef.current;
+    const epoch = renderEpochRef.current;
+    if (!term || outputBusyRef.current || renderFrameRef.current !== null) return;
+    renderFrameRef.current = requestAnimationFrame(() => {
+      if (epoch !== renderEpochRef.current || termRef.current !== term) return;
+      renderFrameRef.current = null;
+      const promotion = promotionRef.current;
+      const chunks = promotion ? promotion.chunks : outputRef.current;
+      const size = promotion ? promotion.size : outputSizeRef.current;
+      if (!size && !promotion) return;
+      // During promotion, only the snapshotted pre-state queue is drained.
+      // New RX remains in outputRef until the old writes and final fence finish.
+      if (promotion) { promotion.chunks = []; promotion.size = 0; }
+      else { outputRef.current = []; outputSizeRef.current = 0; }
+      const parserFence = promotion !== null && size === 0;
+      // A zero-byte write drains callbacks but retains a half-parsed CSI. CAN
+      // cancels only the pending escape/control sequence, preserving DEC modes
+      // and scrollback. It goes to the local parser, never the RX log or UART.
+      const bytes = parserFence ? new Uint8Array([0x18]) : new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+      outputBusyRef.current = true;
+      // Uint8Array lets xterm's streaming UTF-8 decoder span binary WS frames.
+      term.write(bytes, () => {
+        // A disposed renderer must not unlock or drain its successor's queue.
+        if (epoch !== renderEpochRef.current || termRef.current !== term) return;
+        outputBusyRef.current = false;
+        // Only the CAN callback after all pre-state writes (including an
+        // already in-flight write and user Clear) may lift suppression.
+        if (parserFence && promotionRef.current === promotion) {
+          promotionRef.current = null;
+          enabledResponderRef.current = terminalInputPolicy(session.getState()).responder;
+          syncInputState();
         }
+        if (aliveRef.current) scheduleOutput();
       });
-    logWriteQueueRef.current = operation.catch(() => {});
-    operation.catch((reason) => recordLogCacheFailure(reason, updateState));
-    return operation;
-  }
+    });
+  };
 
-  function scheduleLogCache(text: string) {
-    if (!text || Date.now() < logCacheRetryAfterRef.current) return;
-    pendingLogRef.current += text;
-    if (pendingLogRef.current.length >= LOG_FLUSH_CHARS) {
-      void flushLogCache();
-      return;
+  const receive = (bytes: Uint8Array) => {
+    const copy = bytes.slice();
+    logRef.current.push(copy);
+    logSizeRef.current += copy.length;
+    while (logSizeRef.current > LOG_LIMIT) {
+      const first = logRef.current[0];
+      const excess = logSizeRef.current - LOG_LIMIT;
+      if (first.length <= excess) { logRef.current.shift(); logSizeRef.current -= first.length; }
+      else { logRef.current[0] = first.slice(excess); logSizeRef.current -= excess; }
     }
-    if (logFlushTimerRef.current == null) {
-      logFlushTimerRef.current = window.setTimeout(() => {
-        void flushLogCache();
-      }, LOG_FLUSH_INTERVAL_MS);
-    }
-  }
-
-  function flushTerminalOutput() {
-    terminalRenderFrameRef.current = null;
-    if (!visibleRef.current || !termRef.current) return;
-
-    const output: string[] = [];
-    let remaining = TERMINAL_RENDER_CHUNK_CHARS;
-    let consumed = 0;
-    while (remaining > 0 && pendingOutputChunksRef.current.length > 0) {
-      const first = pendingOutputChunksRef.current[0];
-      if (first.length <= remaining) {
-        pendingOutputChunksRef.current.shift();
-        output.push(first);
-        remaining -= first.length;
-        consumed += first.length;
-      } else {
-        output.push(first.slice(0, remaining));
-        pendingOutputChunksRef.current[0] = first.slice(remaining);
-        consumed += remaining;
-        remaining = 0;
-      }
-    }
-    pendingOutputCharsRef.current -= consumed;
-    if (output.length > 0) termRef.current.write(output.join(""));
-    if (pendingOutputCharsRef.current > 0) scheduleTerminalOutput();
-  }
-
-  function scheduleTerminalOutput() {
-    if (
-      !visibleRef.current
-      || !termRef.current
-      || terminalRenderFrameRef.current != null
-    ) return;
-    terminalRenderFrameRef.current = window.requestAnimationFrame(flushTerminalOutput);
-  }
-
-  function append(text: string) {
-    if (!text) return;
-    pendingOutputChunksRef.current.push(text);
-    pendingOutputCharsRef.current += text.length;
-    trimTerminalOutputBuffer();
-    scheduleTerminalOutput();
-  }
-
-  function prependTerminalOutput(text: string) {
-    if (!text) return;
-    pendingOutputChunksRef.current.unshift(text);
-    pendingOutputCharsRef.current += text.length;
-    trimTerminalOutputBuffer();
-    scheduleTerminalOutput();
-  }
-
-  function trimTerminalOutputBuffer() {
-    let overflow = pendingOutputCharsRef.current - TERMINAL_RENDER_BUFFER_CHARS;
-    while (overflow > 0 && pendingOutputChunksRef.current.length > 0) {
-      const first = pendingOutputChunksRef.current[0];
-      if (first.length <= overflow) {
-        pendingOutputChunksRef.current.shift();
-        pendingOutputCharsRef.current -= first.length;
-        overflow -= first.length;
-      } else {
-        pendingOutputChunksRef.current[0] = first.slice(overflow);
-        pendingOutputCharsRef.current -= overflow;
-        overflow = 0;
-      }
-    }
-  }
-
-  function recordRxBytes(byteLength: number) {
-    if (byteLength <= 0) return;
-    totalRxBytesRef.current += byteLength;
-    if (rxCounterTimerRef.current != null) return;
-    rxCounterTimerRef.current = window.setTimeout(() => {
-      rxCounterTimerRef.current = null;
-      setRxBytes(totalRxBytesRef.current);
-    }, RX_COUNTER_INTERVAL_MS);
-  }
-
-  const appendReceived = (text: string) => {
-    append(text);
-    scheduleLogCache(text);
-    const receivedAtMs = performance.now();
-    receiveListenersRef.current.forEach((listener) => listener(text, receivedAtMs));
+    setLogBytes(logSizeRef.current);
+    if (outputSizeRef.current + (promotionRef.current?.size ?? 0) + copy.length <= OUTPUT_LIMIT) {
+      outputRef.current.push(copy);
+      outputSizeRef.current += copy.length;
+      scheduleOutput();
+    } else setLocalDropped((count) => count + copy.length);
   };
 
   const clear = () => {
-    const generation = logCacheGenerationRef.current + 1;
-    logCacheGenerationRef.current = generation;
-    totalRxBytesRef.current = 0;
-    if (rxCounterTimerRef.current != null) {
-      window.clearTimeout(rxCounterTimerRef.current);
-      rxCounterTimerRef.current = null;
-    }
-    setRxBytes(0);
-    setCachedLogBytes(0);
-    if (terminalRenderFrameRef.current != null) {
-      window.cancelAnimationFrame(terminalRenderFrameRef.current);
-      terminalRenderFrameRef.current = null;
-    }
-    pendingOutputChunksRef.current = [];
-    pendingOutputCharsRef.current = 0;
-    pendingLogRef.current = "";
-    if (logFlushTimerRef.current != null) {
-      window.clearTimeout(logFlushTimerRef.current);
-      logFlushTimerRef.current = null;
-    }
-    const operation = logWriteQueueRef.current
-      .then(() => clearSerialLog(channel))
-      .then(() => {
-        resetLogCacheFailure(generation === logCacheGenerationRef.current);
-        if (generation === logCacheGenerationRef.current) setCachedLogBytes(0);
-      });
-    logWriteQueueRef.current = operation.catch(() => {});
-    operation.catch((reason) => recordLogCacheFailure(reason, true));
+    logRef.current = []; logSizeRef.current = 0;
+    outputRef.current = []; outputSizeRef.current = 0;
+    if (promotionRef.current) { promotionRef.current.chunks = []; promotionRef.current.size = 0; }
+    setLogBytes(0); setLocalDropped(0);
     termRef.current?.clear();
     termRef.current?.write("\u001b[2J\u001b[H");
   };
 
-  const updateAutomationActive = (active: boolean) => {
-    automationActiveRef.current = active;
-    setAutomationActive(active);
-    const ws = wsRef.current;
-    if (sourceRef.current === "bridge" && ws?.readyState === WebSocket.OPEN) {
-      const request = active
-        ? serialBrokerClaimRequest(channel, `Web automation ${channel.toUpperCase()}`)
-        : serialBrokerReleaseRequest(channel);
-      ws.send(JSON.stringify(request));
-    }
-  };
-
-  function updateBrokerWriteLocked(locked: boolean) {
-    brokerWriteLockedRef.current = locked;
-    setBrokerWriteLocked(locked);
-  }
-
-  function rejectBrokerRequests(reason: unknown) {
-    const error = reason instanceof Error ? reason : new Error(String(reason));
-    for (const pending of brokerPendingRequestsRef.current.values()) {
-      window.clearTimeout(pending.timer);
-      pending.reject(error);
-    }
-    brokerPendingRequestsRef.current.clear();
-  }
-
-  function settleBrokerRequest(
-    requestId: string | undefined,
-    frame: SerialBrokerFrame,
-    error?: Error,
-  ): boolean {
-    if (!requestId) return false;
-    const pending = brokerPendingRequestsRef.current.get(requestId);
-    if (!pending) return false;
-    brokerPendingRequestsRef.current.delete(requestId);
-    window.clearTimeout(pending.timer);
-    if (error) pending.reject(error);
-    else pending.resolve(frame);
-    return true;
-  }
-
-  function sendBrokerRequest(
-    ws: WebSocket,
-    request: Record<string, unknown>,
-    timeoutMs: number,
-  ): Promise<SerialBrokerFrame> {
-    const requestId = typeof request.request_id === "string" ? request.request_id : "";
-    if (!requestId) return Promise.reject(new Error("broker request is missing request_id"));
-    if (ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error(t("serial.disconnectedWrite")));
-    }
-    return new Promise((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        brokerPendingRequestsRef.current.delete(requestId);
-        reject(new Error(`serial broker request timed out: ${request.type}`));
-      }, timeoutMs);
-      brokerPendingRequestsRef.current.set(requestId, { resolve, reject, timer });
-      try {
-        ws.send(JSON.stringify(request));
-      } catch (reason) {
-        window.clearTimeout(timer);
-        brokerPendingRequestsRef.current.delete(requestId);
-        reject(reason instanceof Error ? reason : new Error(String(reason)));
-      }
-    });
-  }
-
-  async function disconnect(physicalDisconnect = false, notifyBroker = true) {
-    const reader = readerRef.current;
-    const readTask = readTaskRef.current;
-    const port = portRef.current;
-    const ws = wsRef.current;
-    const activeSource = sourceRef.current;
-
-    sourceRef.current = null;
-    writeGenerationRef.current += 1;
-    if (notifyBroker && activeSource === "bridge" && ws?.readyState === WebSocket.OPEN) {
-      try {
-        await sendBrokerRequest(
-          ws,
-          serialBrokerCloseRequest(channel),
-          BROKER_CLOSE_TIMEOUT_MS,
-        );
-      } catch {
-        // Closing the WebSocket still makes the broker release this subscription.
-      }
-    }
-
-    readerRef.current = null;
-    readTaskRef.current = null;
-    portRef.current = null;
-    wsRef.current = null;
-    setConnecting(false);
-    brokerClientIdRef.current = null;
-    updateBrokerWriteLocked(false);
-    rejectBrokerRequests(new Error("serial broker disconnected"));
-
-    try { await reader?.cancel(); } catch { /* The OS may already have removed the device. */ }
-    try { await readTask; } catch { /* Read errors are reported by the read task. */ }
-    try { await port?.close(); } catch { /* A physically disconnected port is already closed. */ }
-    try { ws?.close(); } catch { /* Ignore an already-closed bridge socket. */ }
-    if (port) releasePort(channel, port, physicalDisconnect);
-    setSource(null);
-    setPortInfo("");
-  }
-
   useEffect(() => {
-    sourceRef.current = source;
-    if (termRef.current) {
-      termRef.current.options.cursorBlink = !!source;
-      if (source && visible) termRef.current.focus();
-    }
-  }, [source, visible]);
-
-  useEffect(() => {
-    automationActiveRef.current = automationActive;
-  }, [automationActive]);
-
-  useEffect(() => {
-    lineEndingRef.current = lineEnding;
-  }, [lineEnding]);
-
-  useEffect(() => {
-    const previous = activityCountersRef.current;
-    activityCountersRef.current = { rxBytes, txBytes };
-    const now = performance.now();
-    if (
-      source
-      && (rxBytes > previous.rxBytes || txBytes > previous.txBytes)
-      && now - lastActivityPulseAtRef.current >= ACTIVITY_PULSE_INTERVAL_MS
-    ) {
-      lastActivityPulseAtRef.current = now;
-      setActivityPulse((pulse) => pulse + 1);
-    }
-  }, [rxBytes, source, txBytes]);
-
-  useEffect(() => {
-    onStatus(channel, {
-      connected: !!source,
-      connecting,
-      automationActive,
-      brokerWriteLocked,
-      source,
-      portInfo,
-      baud,
-      lineEnding,
-      rxBytes,
-      txBytes,
-    });
-  }, [automationActive, baud, brokerWriteLocked, channel, connecting, lineEnding, onStatus, portInfo, rxBytes, source, txBytes]);
-
-  useEffect(() => {
-    const host = terminalHostRef.current;
+    const host = hostRef.current;
     if (!host) return;
+    aliveRef.current = true;
     let disposed = false;
+    let modules: { xterm: typeof import("@xterm/xterm"); addon: typeof import("@xterm/addon-fit") } | null = null;
     let term: XTerm | null = null;
-    let fitAddon: FitAddon | null = null;
-    let inputDisposable: { dispose(): void } | null = null;
-    let resizeObserver: ResizeObserver | null = null;
-    let themeObserver: MutationObserver | null = null;
-    const fit = () => {
-      try { fitAddon?.fit(); } catch { /* Ignore transient layout changes. */ }
+    let fit: FitAddon | null = null;
+    let resize: ResizeObserver | null = null;
+    let theme: MutationObserver | null = null;
+    const disposables: { dispose(): void }[] = [];
+    const disposeRenderer = () => {
+      renderEpochRef.current += 1;
+      if (renderFrameRef.current !== null) cancelAnimationFrame(renderFrameRef.current);
+      renderFrameRef.current = null;
+      outputRef.current = []; outputSizeRef.current = 0; outputBusyRef.current = false;
+      promotionRef.current = null; enabledResponderRef.current = false;
+      termRef.current = null; scheduleFitRef.current = null;
+      disposables.splice(0).forEach((item) => item.dispose());
+      resize?.disconnect(); theme?.disconnect();
+      fit?.dispose(); term?.dispose();
+      fit = null; term = null;
+      host.replaceChildren();
     };
-    document.addEventListener("fullscreenchange", fit);
-
-    void (async () => {
-      const [{ Terminal }, { FitAddon }, cachedLog] = await Promise.all([
-        import("@xterm/xterm"),
-        import("@xterm/addon-fit"),
-        readSerialLog(channel, SERIAL_LOG_RESTORE_BYTES).then(
-          (snapshot) => ({ snapshot, error: null as unknown }),
-          (error: unknown) => ({
-            snapshot: { text: "", totalBytes: 0 },
-            error,
-          })
-        ),
-      ]);
-      if (disposed) return;
-      if (cachedLog.error) reportLogCacheError(cachedLog.error);
-      else setCachedLogBytes(cachedLog.snapshot.totalBytes);
-      term = new Terminal({
-        cursorBlink: !!sourceRef.current,
-        fontFamily: terminalFontFamilyFromRoot(),
-        fontSize,
-        lineHeight: 1.15,
-        scrollback: 10000,
-        theme: resolveTerminalTheme(),
-      });
-      fitAddon = new FitAddon();
-      term.loadAddon(fitAddon);
-      term.open(host);
-      inputDisposable = term.onData((data) => {
-        if (automationActiveRef.current || brokerWriteLockedRef.current || !sourceRef.current) return;
-        const normalized = normalizeSerialTerminalInput(data, lineEndingRef.current);
-        if (normalized) void enqueueSerial(normalized);
-      });
-      termRef.current = term;
-      fitAddonRef.current = fitAddon;
-      prependTerminalOutput(cachedLog.snapshot.text);
-      scheduleTerminalOutput();
-      resizeObserver = new ResizeObserver(fit);
-      resizeObserver.observe(host);
-      themeObserver = new MutationObserver(() => {
-        if (!term) return;
-        const nextFontFamily = terminalFontFamilyFromRoot();
-        const fontChanged = term.options.fontFamily !== nextFontFamily;
-        term.options.theme = resolveTerminalTheme();
-        if (fontChanged) term.options.fontFamily = nextFontFamily;
-        term.refresh(0, Math.max(0, term.rows - 1));
-        if (fontChanged) requestAnimationFrame(fit);
-      });
-      themeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ["data-theme", "data-terminal-theme", "data-terminal-font-family"],
-      });
-      requestAnimationFrame(fit);
-    })();
-
-    return () => {
-      disposed = true;
-      void flushLogCache(false);
-      void disconnect();
-      resizeObserver?.disconnect();
-      themeObserver?.disconnect();
-      inputDisposable?.dispose();
-      document.removeEventListener("fullscreenchange", fit);
-      if (terminalRenderFrameRef.current != null) {
-        window.cancelAnimationFrame(terminalRenderFrameRef.current);
-        terminalRenderFrameRef.current = null;
-      }
-      if (rxCounterTimerRef.current != null) {
-        window.clearTimeout(rxCounterTimerRef.current);
-        rxCounterTimerRef.current = null;
-      }
-      term?.dispose();
-      termRef.current = null;
-      fitAddonRef.current = null;
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    const flushBeforeBackground = () => {
-      if (document.visibilityState === "hidden") void flushLogCache();
-    };
-    const flushBeforeUnload = () => void flushLogCache(false);
-    document.addEventListener("visibilitychange", flushBeforeBackground);
-    window.addEventListener("pagehide", flushBeforeUnload);
-    return () => {
-      document.removeEventListener("visibilitychange", flushBeforeBackground);
-      window.removeEventListener("pagehide", flushBeforeUnload);
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    visibleRef.current = visible;
-    if (!visible) {
-      if (terminalRenderFrameRef.current != null) {
-        window.cancelAnimationFrame(terminalRenderFrameRef.current);
-        terminalRenderFrameRef.current = null;
-      }
-      return;
-    }
-    requestAnimationFrame(() => {
-      flushTerminalOutput();
-      try { fitAddonRef.current?.fit(); } catch { /* Ignore a transient layout change. */ }
-    });
-  }, [compact, visible]);
-
-  useEffect(() => {
-    if (!termRef.current) return;
-    termRef.current.options.fontSize = fontSize;
-    requestAnimationFrame(() => {
-      try { fitAddonRef.current?.fit(); } catch { /* Ignore transient layout changes. */ }
-    });
-  }, [fontSize]);
-
-  async function connectWebSerial() {
-    setError(null);
-    setShowLinuxSerialHelp(false);
-    setSerialFixCopyState("idle");
-    setConnecting(true);
-    let failureStage: "request" | "open" = "request";
-    try {
-      const port = await requestPort(channel);
-      portRef.current = port;
-      failureStage = "open";
-      await port.open({ baudRate: baud });
-      const decoder = new TextDecoder();
-      const reader = port.readable!.getReader();
-      readerRef.current = reader;
-      const readTask = (async () => {
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (value) {
-              recordRxBytes(value.byteLength);
-              appendReceived(decoder.decode(value, { stream: true }));
-            }
-          }
-        } catch (reason) {
-          if (readerRef.current === reader) {
-            append(`\r\n[read error: ${reason instanceof Error ? reason.message : reason}]\r\n`);
-          }
-        } finally {
-          const tail = decoder.decode();
-          if (tail) appendReceived(tail);
-          try { reader.releaseLock(); } catch { /* The lock may already be released. */ }
-          if (readerRef.current === reader) readerRef.current = null;
-        }
-      })();
-      readTaskRef.current = readTask;
-      sourceRef.current = "webserial";
-      setSource("webserial");
-      setShowLinuxSerialHelp(false);
-      setPortInfo(`CH347F · Web Serial`);
-      setConnecting(false);
-      port.addEventListener("disconnect", () => {
-        if (portRef.current !== port) return;
-        append("\r\n[device disconnected]\r\n");
-        void disconnect(true);
-      }, { once: true });
-    } catch (reason) {
-      await disconnect();
-      setError(reason instanceof Error ? reason.message : String(reason));
-      setShowLinuxSerialHelp(shouldShowLinuxSerialPermissionHelp({
-        isLinux: isLinuxSerialHost(navigator),
-        stage: failureStage,
-        error: reason,
+    const openRenderer = (epoch: number, fontFamily: string) => {
+      if (disposed || !modules || epoch !== renderEpochRef.current) return;
+      const current = session.getState();
+      const policy = terminalInputPolicy(current);
+      enabledResponderRef.current = policy.responder && !promotionRef.current;
+      const nextTerm = new modules.xterm.Terminal({ cursorBlink: policy.manual, disableStdin: !policy.manual || !enabledResponderRef.current, screenReaderMode: true,
+        fontFamily, fontSize: fontSizeRef.current, lineHeight: 1.15,
+        scrollback: 10000, theme: resolveTerminalTheme(), windowOptions: { getWinSizeChars: true } });
+      const nextFit = new modules.addon.FitAddon(); nextTerm.loadAddon(nextFit); nextTerm.open(host);
+      term = nextTerm; fit = nextFit; termRef.current = nextTerm;
+      syncInputState();
+      const active = () => !disposed && epoch === renderEpochRef.current && termRef.current === nextTerm;
+      let fitFrame: number | null = null;
+      let requestedFont = { fontFamily, fontSize: fontSizeRef.current, ready: true };
+      const syncFontRequest = () => {
+        const fontFamily = terminalFontFamilyFromRoot();
+        const fontSize = fontSizeRef.current;
+        if (requestedFont.fontFamily === fontFamily && requestedFont.fontSize === fontSize) return requestedFont;
+        const request = { fontFamily, fontSize, ready: false };
+        requestedFont = request;
+        const ready = terminalFontReady(fontFamily, fontSize);
+        if (ready) void ready.then(() => {
+          if (!active() || requestedFont !== request) return;
+          request.ready = true;
+          scheduleFit();
+        });
+        else request.ready = true;
+        return request;
+      };
+      // Fit only the local xterm, after layout. All resize/font paths share one
+      // frame. It sends nothing to UART; target size queries use the existing
+      // automatic-reply gate, not an unsolicited remote resize message.
+      const scheduleFit = () => {
+        if (!active()) return;
+        syncFontRequest();
+        if (fitFrame !== null) return;
+        fitFrame = requestAnimationFrame(() => {
+          fitFrame = null;
+          if (!active() || document.visibilityState === "hidden") return;
+          const request = syncFontRequest();
+          if (!request.ready) return;
+          // An App workspace can hide an ancestor without hiding the browser
+          // document. Never let percentage computed sizes shrink either buffer.
+          const box = host.getBoundingClientRect();
+          if (box.width <= 0 || box.height <= 0) return;
+          try {
+            // Font options measure immediately. Apply the latest loaded style
+            // only with a real layout, never while an ancestor is hidden.
+            if (nextTerm.options.fontFamily !== request.fontFamily) nextTerm.options.fontFamily = request.fontFamily;
+            if (nextTerm.options.fontSize !== request.fontSize) nextTerm.options.fontSize = request.fontSize;
+            // Public resize remeasures an invalid (zero-sized) character cache
+            // when a DOM-measured renderer was first opened while hidden.
+            nextTerm.resize(nextTerm.cols, nextTerm.rows);
+            nextFit.fit();
+          } catch { /* Transient hidden layout. */ }
+        });
+      };
+      const fitWhenVisible = () => { if (document.visibilityState === "visible") scheduleFit(); };
+      scheduleFitRef.current = scheduleFit;
+      window.addEventListener("resize", scheduleFit);
+      document.addEventListener("fullscreenchange", scheduleFit);
+      document.addEventListener("visibilitychange", fitWhenVisible);
+      disposables.push({ dispose: () => {
+        if (fitFrame !== null) cancelAnimationFrame(fitFrame);
+        fitFrame = null;
+        window.removeEventListener("resize", scheduleFit);
+        document.removeEventListener("fullscreenchange", scheduleFit);
+        document.removeEventListener("visibilitychange", fitWhenVisible);
+      } });
+      setTerminalVersion((version) => version + 1);
+      const send = (bytes: string | Uint8Array) => {
+        if (!active() || !terminalInputPolicy(session.getState()).manual) return;
+        void (typeof bytes === "string" ? session.writeManual(bytes) : session.writeBinaryManual(bytes)).catch(() => {});
+      };
+      const automatic = () => enabledResponderRef.current && !promotionRef.current && terminalInputPolicy(session.getState()).responder;
+      disposables.push(nextTerm.onData((data) => {
+        if (automatic()) send(normalizeSerialTerminalInput(data, lineEndingRef.current));
       }));
-    }
-  }
-
-  function connectBridge() {
-    setError(null);
-    setShowLinuxSerialHelp(false);
-    setSerialFixCopyState("idle");
-    brokerClientIdRef.current = null;
-    updateBrokerWriteLocked(false);
-    rejectBrokerRequests(new Error("serial broker reconnecting"));
-    if (wsRef.current) {
-      try { wsRef.current.close(); } catch { /* Ignore a stale bridge socket. */ }
-      wsRef.current = null;
-    }
-    setConnecting(true);
-    const ws = new WebSocket(`ws://127.0.0.1:${BRIDGE_PORT}/serial`);
-    wsRef.current = ws;
-    ws.onopen = () => ws.send(JSON.stringify(serialBrokerOpenRequest(channel, baud)));
-    ws.onmessage = (event) => {
-      const msg = parseSerialBrokerServerFrame(event.data);
-      if (!msg || (msg.channel && msg.channel !== channel)) return;
-      if (msg.type === "hello") {
-        brokerClientIdRef.current = typeof msg.client_id === "string" ? msg.client_id : null;
-      } else if (msg.type === "data") {
-        const text = String(msg.text ?? "");
-        const byteCount = typeof msg.byte_count === "number"
-          ? msg.byte_count
-          : new TextEncoder().encode(text).byteLength;
-        recordRxBytes(byteCount);
-        appendReceived(text);
-      } else if (msg.type === "opened") {
-        if (wsRef.current !== ws) return;
-        sourceRef.current = "bridge";
-        setConnecting(false);
-        setSource("bridge");
-        setShowLinuxSerialHelp(false);
-        setPortInfo(`${String(msg.path ?? "CH347F")} · Host Broker`);
-      } else if (msg.type === "write_ack") {
-        settleBrokerRequest(msg.request_id, msg);
-      } else if (msg.type === "claimed" || msg.type === "released") {
-        settleBrokerRequest(msg.request_id, msg);
-      } else if (msg.type === "status") {
-        const ownerClientId = msg.owner?.client_id;
-        updateBrokerWriteLocked(Boolean(
-          ownerClientId && ownerClientId !== brokerClientIdRef.current
-        ));
-      } else if (msg.type === "error") {
-        setConnecting(false);
-        const message = String(msg.message ?? msg.code ?? "serial broker error");
-        settleBrokerRequest(msg.request_id, msg, new Error(message));
-        if (msg.code === "serial_busy") updateBrokerWriteLocked(true);
-        setError(message);
-        setShowLinuxSerialHelp(shouldShowLinuxSerialPermissionHelp({
-          isLinux: isLinuxSerialHost(navigator),
-          stage: "bridge",
-          error: message,
-        }));
-      } else if (msg.type === "closed") {
-        if (settleBrokerRequest(msg.request_id, msg)) return;
-        append("\r\n[Host Broker closed]\r\n");
-        void disconnect(false, false);
+      disposables.push(nextTerm.onBinary((data) => {
+        if (automatic()) send(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff));
+      }));
+      // In pinned xterm, public onKey fires before CoreService's disableStdin
+      // check. Nonresponders use it only for explicit keyboard input, never RX.
+      disposables.push(nextTerm.onKey(({ key, domEvent }) => {
+        if (!domEvent.isComposing && domEvent.keyCode !== 229 && !automatic()) {
+          send(normalizeSerialTerminalInput(key, lineEndingRef.current));
+        }
+      }));
+      const manualPaste = (event: ClipboardEvent) => {
+        if (!active() || automatic()) return;
+        // Capture before xterm's paste listener; the active-responder branch
+        // stays entirely with xterm onData. Never send through both paths.
+        event.preventDefault(); event.stopImmediatePropagation();
+        const text = event.clipboardData?.getData("text/plain");
+        if (text !== undefined) {
+          // Match xterm Clipboard.prepareTextForTerminal/bracketTextForPaste,
+          // then use the same configured line-ending path as active onData.
+          const prepared = text.replace(/\r?\n/g, "\r");
+          const payload = nextTerm.modes.bracketedPasteMode && nextTerm.options.ignoreBracketedPasteMode !== true
+            ? `\u001b[200~${prepared}\u001b[201~` : prepared;
+          send(normalizeSerialTerminalInput(payload, lineEndingRef.current));
+          if (nextTerm.textarea) nextTerm.textarea.value = "";
+        }
+      };
+      const manualComposition = (event: CompositionEvent) => {
+        if (!active() || automatic()) return;
+        // xterm defers composition TX; consume the event before a CAN callback
+        // can promote this parser and let that delayed native path send again.
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (event.data) send(normalizeSerialTerminalInput(event.data, lineEndingRef.current));
+        if (nextTerm.textarea) nextTerm.textarea.value = "";
+      };
+      host.addEventListener("paste", manualPaste, true);
+      host.addEventListener("compositionend", manualComposition, true);
+      disposables.push({ dispose: () => host.removeEventListener("paste", manualPaste, true) });
+      disposables.push({ dispose: () => host.removeEventListener("compositionend", manualComposition, true) });
+      resize = new ResizeObserver(scheduleFit); resize.observe(host);
+      theme = new MutationObserver(() => {
+        if (!active()) return;
+        nextTerm.options.theme = resolveTerminalTheme();
+        scheduleFit();
+      });
+      theme.observe(document.documentElement, { attributes: true,
+        attributeFilter: ["data-theme", "data-terminal-theme", "data-terminal-font-family"] });
+      scheduleFit(); scheduleOutput();
+    };
+    const createRenderer = () => {
+      if (disposed || !modules) return;
+      const epoch = renderEpochRef.current;
+      const fontFamily = terminalFontFamilyFromRoot();
+      const fontSize = fontSizeRef.current;
+      const open = () => {
+        if (disposed || epoch !== renderEpochRef.current) return;
+        if (fontFamily !== terminalFontFamilyFromRoot() || fontSize !== fontSizeRef.current) {
+          createRenderer();
+          return;
+        }
+        openRenderer(epoch, fontFamily);
+      };
+      const ready = terminalFontReady(fontFamily, fontSize);
+      if (ready) void ready.then(open);
+      else open();
+    };
+    generationRef.current = session.getState().serial?.generation ?? null;
+    responderRef.current = terminalInputPolicy(session.getState()).responder;
+    const unsubscribeState = session.subscribeState(() => {
+      const current = session.getState();
+      const generation = current.serial?.generation ?? null;
+      const responder = terminalInputPolicy(current).responder;
+      if (generation !== generationRef.current) {
+        generationRef.current = generation;
+        responderRef.current = responder;
+        disposeRenderer(); createRenderer();
+        return;
       }
-    };
-    ws.onerror = () => {
-      if (wsRef.current !== ws) return;
-      setConnecting(false);
-      setError(t("serial.bridgeError"));
-      setShowLinuxSerialHelp(false);
-    };
-    ws.onclose = () => {
-      if (wsRef.current !== ws) return;
-      rejectBrokerRequests(new Error("serial broker connection closed"));
-      wsRef.current = null;
-      sourceRef.current = null;
-      brokerClientIdRef.current = null;
-      updateBrokerWriteLocked(false);
-      setConnecting(false);
-      setSource(null);
-      setPortInfo("");
-    };
-  }
-
-  async function writeSerial(data: string) {
-    const activeSource = sourceRef.current;
-    if (!activeSource) throw new Error(t("serial.disconnectedWrite"));
-    if (!data) return;
-    const bytes = new TextEncoder().encode(data);
-    try {
-      if (activeSource === "webserial" && portRef.current?.writable) {
-        const writer = portRef.current.writable.getWriter();
-        try { await writer.write(bytes); } finally { writer.releaseLock(); }
-      } else if (activeSource === "bridge" && wsRef.current?.readyState === WebSocket.OPEN) {
-        if (brokerWriteLockedRef.current) throw new Error(t("serial.brokerInputLocked"));
-        const response = await sendBrokerRequest(
-          wsRef.current,
-          serialBrokerWriteRequest(channel, data),
-          BROKER_WRITE_TIMEOUT_MS,
-        );
-        if (response.type !== "write_ack") throw new Error("serial broker did not acknowledge write");
-      } else {
-        throw new Error(t("serial.disconnectedWrite"));
-      }
-      setTxBytes((count) => count + bytes.byteLength);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-      throw reason;
-    }
-  }
-
-  function enqueueSerial(data: string): Promise<void> {
-    if (!sourceRef.current) return Promise.reject(new Error(t("serial.disconnectedWrite")));
-    if (!data) return Promise.resolve();
-    const generation = writeGenerationRef.current;
-    const operation = writeQueueRef.current.then(() => {
-      if (generation !== writeGenerationRef.current) return;
-      return writeSerial(data);
+      if (responder !== responderRef.current) {
+        responderRef.current = responder;
+        enabledResponderRef.current = false;
+        if (renderFrameRef.current !== null) cancelAnimationFrame(renderFrameRef.current);
+        renderFrameRef.current = null;
+        if (responder) {
+          promotionRef.current = { chunks: outputRef.current, size: outputSizeRef.current };
+          outputRef.current = []; outputSizeRef.current = 0;
+        } else if (promotionRef.current) {
+          // Demotion cancels an unfinished promotion, keeping both queues in
+          // their original order and rendering everything as passive RX.
+          outputRef.current = [...promotionRef.current.chunks, ...outputRef.current];
+          outputSizeRef.current += promotionRef.current.size;
+          promotionRef.current = null;
+        }
+        syncInputState(); scheduleOutput();
+      } else syncInputState();
     });
-    writeQueueRef.current = operation.catch(() => {});
-    return operation;
+    const unsubscribeBytes = session.subscribeBytes(receive);
+    const unsubscribeClear = session.subscribeClear(clear);
+    void Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")]).then(([xterm, addon]) => {
+      if (disposed) return;
+      modules = { xterm, addon };
+      createRenderer();
+    });
+    return () => {
+      disposed = true; aliveRef.current = false;
+      unsubscribeState(); unsubscribeBytes(); unsubscribeClear();
+      disposeRenderer();
+    };
+  }, [session]);
+
+  const connected = snapshot.phase === "connected";
+  const connecting = snapshot.phase === "connecting";
+  const readOnly = !connected || snapshot.serial?.state !== "ready" || snapshot.serial.read_only
+    || snapshot.configuring || snapshot.backpressure || automationActive;
+  const responder = terminalInputPolicy(snapshot).responder;
+  useEffect(() => { lineEndingRef.current = lineEnding; }, [lineEnding]);
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    syncInputState();
+  }, [readOnly, responder, terminalVersion, session]);
+  useEffect(() => {
+    scheduleFitRef.current?.();
+  }, [fontSize, terminalVersion]);
+  useEffect(() => {
+    if (snapshot.serial) setDraft({ ...snapshot.serial.config, baud: String(snapshot.serial.config.baud) });
+  }, [snapshot.serial]);
+
+  const statusKey = snapshot.phase === "unavailable" ? "serial.unavailable"
+    : connecting ? "serial.connecting" : !connected ? "serial.disconnected"
+    : snapshot.serial?.state === "faulted" ? "serial.faulted"
+    : snapshot.serial?.state === "paused" ? "serial.suspended"
+    : snapshot.configuring || snapshot.serial?.state === "reconfig" ? "serial.configuring"
+    : snapshot.serial?.read_only ? "serial.readOnly" : !responder ? "serial.observer" : "serial.connected";
+  const errorText = snapshot.phase === "unavailable" ? t("serial.unavailableHint")
+    : snapshot.error?.code === "backpressure" || snapshot.error?.code === "queue_full" ? t("serial.inputRejected")
+    : snapshot.error?.code === "generation_conflict" || snapshot.error?.code === "config_conflict"
+      || snapshot.error?.code === "cdc_active" || snapshot.error?.code === "dtr_active"
+      || snapshot.error?.code === "configuration_busy"
+      ? t("serial.configConflict")
+      : snapshot.error?.code === "connection_closed" || snapshot.error?.code === "connection_error" || snapshot.error?.code === "connect_timeout"
+        ? t("serial.connectionLost")
+        : snapshot.error?.code === "generation_changed" ? t("serial.generationChanged")
+          : snapshot.error?.code === "tx_timeout" || snapshot.error?.code === "tx_canceled" ? t("serial.writeIncomplete")
+            : snapshot.error?.code === "config_timeout" || snapshot.error?.code === "config_failed" ? t("serial.configFailed")
+              : snapshot.error?.code === "invalid_baud" ? t("serial.invalidBaud", { min: J4_SERIAL_BAUD_MIN, max: J4_SERIAL_BAUD_MAX })
+                : snapshot.error?.code === "serial_not_ready" ? t("serial.readOnlyHint") : snapshot.error?.message;
+  const inputHint = automationActive ? "serial.automationInputLocked" : snapshot.backpressure ? "serial.backpressure"
+    : !connected ? "serial.connectToInput" : readOnly ? "serial.readOnlyHint" : !responder ? "serial.manualAllowed" : "serial.directInput";
+  const responderInfo = snapshot.serial?.responder;
+  const responderLabel = responder ? t("serial.responder.thisClient") : snapshot.serial?.dtr ? t("serial.responder.cdc")
+    : responderInfo ? `${t(`serial.responder.${responderInfo.transport}`)}${responderInfo.slot === undefined ? "" : ` #${responderInfo.slot}`}`
+      : t("serial.responder.other");
+
+  async function downloadLog() {
+    if (!logSizeRef.current) return;
+    const bytes = new Uint8Array(logSizeRef.current);
+    let offset = 0;
+    for (const chunk of logRef.current) { bytes.set(chunk, offset); offset += chunk.length; }
+    const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `radxa-linkr-j4-${new Date().toISOString().replaceAll(":", "-")}.bin`;
+    anchor.hidden = true;
+    document.body.appendChild(anchor); anchor.click(); anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-
-  useImperativeHandle(ref, () => ({
-    isConnected: () => !!sourceRef.current,
-    isAutomationActive: () => automationActiveRef.current,
-    connectWebSerial,
-    connectBridge,
-    disconnect: () => disconnect(),
-    clear,
-    write: enqueueSerial,
-    setAutomationActive: updateAutomationActive,
-    subscribe: (listener) => {
-      receiveListenersRef.current.add(listener);
-      return () => receiveListenersRef.current.delete(listener);
-    },
-  }));
-
-  async function copySelection() {
-    const selection = termRef.current?.getSelection();
-    if (!selection) return;
-    try { await navigator.clipboard.writeText(selection); } catch { /* Clipboard permission may be denied. */ }
-  }
-
-  async function downloadCachedLog() {
-    try {
-      await flushLogCache();
-      const snapshot = await readSerialLog(channel);
-      setCachedLogBytes(snapshot.totalBytes);
-      setLogCacheError(null);
-      if (!snapshot.text) return;
-      downloadBlob(
-        serialLogFilename(channel),
-        snapshot.text,
-        "text/plain;charset=utf-8"
-      );
-    } catch (reason) {
-      reportLogCacheError(reason);
-    }
-  }
-
-  async function copyLinuxSerialFix() {
-    try {
-      await navigator.clipboard.writeText(LINUX_SERIAL_PERMISSION_COMMAND);
-      setSerialFixCopyState("copied");
-    } catch {
-      setSerialFixCopyState("failed");
-    }
-  }
-
-  async function toggleFullscreen() {
-    const panel = terminalPanelRef.current;
-    if (!panel) return;
-    if (document.fullscreenElement === panel) await document.exitFullscreen();
-    else await panel.requestFullscreen();
-  }
-
-  function handleWebSerialClick(event: ReactMouseEvent<HTMLButtonElement>) {
-    if (webSerialSupported) {
-      void connectWebSerial();
-      return;
-    }
-    onOpenWebSerialSetup(event);
-  }
-
-  const channelLabel = channel.toUpperCase();
-  const inputLocked = automationActive || brokerWriteLocked;
 
   return (
-    <section
-      data-testid={`serial-terminal-${channel}`}
-      aria-label={`${channelLabel} ${t("serial.console")}`}
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line/80 bg-terminal shadow-inner transition-colors"
-    >
-      <div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-terminal px-3 py-2 text-terminal-ink transition-colors">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="relative flex h-2 w-2 shrink-0 items-center justify-center" aria-hidden="true">
-            {source && activityPulse > 0 && (
-              <span
-                key={activityPulse}
-                className="serial-activity-ripple absolute inset-0 rounded-full border border-ok/55"
-              />
-            )}
-            <span className={`relative h-2 w-2 rounded-full ${source ? "bg-ok shadow-[0_0_8px_rgb(var(--c-ok))]" : connecting ? "animate-pulse bg-warn" : "bg-ink-dim/50"}`} />
-          </span>
-          <span className="text-[11px] font-bold uppercase tracking-[0.12em]">{channelLabel}</span>
-          <span className="text-[10px] text-ink-dim">
-            {connecting ? t("serial.connecting") : source ? t("serial.connected") : t("serial.disconnected")}
-          </span>
-          {portInfo && <span className="max-w-[180px] truncate text-[10px] text-ink-dim">{portInfo}</span>}
+    <section ref={panelRef} data-testid="serial-terminal-j4" aria-label={`J4 ${t("serial.console")}`}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line/80 bg-terminal shadow-inner fullscreen:h-screen fullscreen:w-screen">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 px-3 py-2 text-terminal-ink">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${connected && !readOnly ? "bg-ok" : connecting ? "animate-pulse bg-warn motion-reduce:animate-none" : "bg-ink-dim/50"}`} />
+          <span className="font-mono text-xs font-bold">J4</span>
+          <span className="rounded border border-line/70 bg-panel2/35 px-1.5 py-0.5 font-mono text-[10px] text-ink-dim" data-testid="terminal-engine">xterm.js · MCU UART</span>
+          <span role="status" className="text-xs text-ink-dim">{t(statusKey)}</span>
+          {snapshot.serial && <span className="font-mono text-[10px] text-ink-dim">{snapshot.serial.config.baud.toLocaleString()} · {snapshot.serial.config.data_bits}{snapshot.serial.config.parity[0].toUpperCase()}{snapshot.serial.config.stop_bits}</span>}
+          {connected && <span data-testid="serial-terminal-responder" className="rounded border border-line/70 px-1.5 py-0.5 text-[10px] text-ink-dim"
+            title={t("serial.responderHint")}>
+            {t("serial.autoResponder", { responder: responderLabel })}
+          </span>}
         </div>
-        <div className="flex flex-wrap items-center justify-end gap-1">
-          {!source && !connecting && (
-            <>
-              <Button
-                variant={webSerialSupported ? "primary" : "default"}
-                className="min-h-7 rounded-md px-2 py-1 text-[10px]"
-                disabled={automationActive}
-                onClick={handleWebSerialClick}
-              >
-                <Usb size={12} /> {t("serial.webSerial")}
-              </Button>
-              <Button variant="default" disabled={automationActive} className="min-h-7 rounded-md px-2 py-1 text-[10px]" onClick={connectBridge}>
-                <Plug size={12} /> {t("serial.bridge")}
-              </Button>
-            </>
-          )}
-          {(source || connecting) && (
-            <Button
-              variant="ghost"
-              disabled={isSerialDisconnectBlocked({ automationActive, connecting })}
-              className="min-h-7 rounded-md px-2 py-1 text-[10px]"
-              onClick={() => void disconnect()}
-            >
-              {t("serial.disconnect")}
-            </Button>
-          )}
-          <select
-            value={baud}
-            onChange={(event) => setBaud(Number(event.target.value))}
-            disabled={!!source || connecting}
-            aria-label={`${channelLabel} ${t("serial.baud")}`}
-            className="h-7 rounded-md border border-line/80 bg-panel px-1.5 text-[10px] text-ink outline-none transition-colors hover:bg-panel2 disabled:opacity-60"
-          >
-            {BAUD_RATES.map((rate) => <option key={rate} value={rate}>{rate}</option>)}
+        <div className="flex flex-wrap items-center gap-1">
+          <Button type="button" variant={connected ? "default" : "primary"} className="min-h-10 text-xs" disabled={automationActive}
+            onClick={() => { void (connected || connecting ? session.disconnect() : session.connect()); }}>
+            {connected || connecting ? t("serial.disconnect") : t("serial.connectJ4")}
+          </Button>
+          <button type="button" className={iconClass} aria-label={`J4 ${t("serial.configuration")}`} title={t("serial.configuration")}
+            aria-expanded={showConfig} onClick={() => setShowConfig((value) => !value)}><Settings2 size={15} /></button>
+          <select value={lineEnding} onChange={(event) => setLineEnding(event.target.value as SerialLineEnding)}
+            aria-label={`J4 ${t("serial.lineEnding")}`} className={selectClass}>
+            <option value="cr">CR</option><option value="crlf">CRLF</option><option value="lf">LF</option>
           </select>
-          <select
-            value={lineEnding}
-            onChange={(event) => setLineEnding(event.target.value as LineEnding)}
-            aria-label={`${channelLabel} ${t("serial.lineEnding")}`}
-            className="h-7 rounded-md border border-line/80 bg-panel px-1.5 text-[10px] font-medium text-ink outline-none transition-colors hover:bg-panel2"
-          >
-            <option value="cr">CR</option>
-            <option value="crlf">CRLF</option>
-            <option value="lf">LF</option>
-          </select>
-          <button type="button" onClick={() => setFontSize((size) => Math.max(MIN_FONT_SIZE, size - 1))} className="grid h-7 w-7 place-items-center rounded-md text-ink-dim transition-colors hover:bg-panel2 hover:text-ink" aria-label={`${channelLabel} ${t("serial.fontDown")}`}><Minus size={13} /></button>
-          <button type="button" onClick={() => setFontSize((size) => Math.min(MAX_FONT_SIZE, size + 1))} className="grid h-7 w-7 place-items-center rounded-md text-ink-dim transition-colors hover:bg-panel2 hover:text-ink" aria-label={`${channelLabel} ${t("serial.fontUp")}`}><Plus size={13} /></button>
-          <button type="button" onClick={() => void copySelection()} className="grid h-7 w-7 place-items-center rounded-md text-ink-dim transition-colors hover:bg-panel2 hover:text-ink" aria-label={`${channelLabel} ${t("serial.copy")}`}><Copy size={13} /></button>
-          <button type="button" disabled={cachedLogBytes === 0 && !pendingLogRef.current} onClick={() => void downloadCachedLog()} className="grid h-7 w-7 place-items-center rounded-md text-ink-dim transition-colors hover:bg-panel2 hover:text-ink disabled:opacity-30" aria-label={`${channelLabel} ${t("serial.downloadLog")}`}><Download size={13} /></button>
-          <button type="button" onClick={clear} className="grid h-7 w-7 place-items-center rounded-md text-ink-dim transition-colors hover:bg-panel2 hover:text-ink" aria-label={`${channelLabel} ${t("serial.clear")}`}><Trash2 size={13} /></button>
-          <button type="button" onClick={() => void toggleFullscreen()} className="grid h-7 w-7 place-items-center rounded-md text-ink-dim transition-colors hover:bg-panel2 hover:text-ink" aria-label={`${channelLabel} ${t("serial.fullscreen")}`}><Maximize2 size={13} /></button>
+          <button type="button" className={iconClass} aria-label={`J4 ${t("serial.fontDown")}`} title={t("serial.fontDown")} disabled={fontSize <= 10} onClick={() => setFontSize((size) => size - 1)}><Minus size={14} /></button>
+          <button type="button" className={iconClass} aria-label={`J4 ${t("serial.fontUp")}`} title={t("serial.fontUp")} disabled={fontSize >= 20} onClick={() => setFontSize((size) => size + 1)}><Plus size={14} /></button>
+          <button type="button" className={iconClass} aria-label={`J4 ${t("serial.copy")}`} title={t("serial.copy")} onClick={() => { const text = termRef.current?.getSelection(); if (text) void navigator.clipboard?.writeText(text).catch(() => {}); }}><Copy size={14} /></button>
+          <button type="button" className={iconClass} aria-label={`J4 ${t("serial.downloadLog")}`} title={t("serial.downloadLog")} disabled={!logBytes} onClick={() => void downloadLog()}><Download size={14} /></button>
+          <button type="button" className={iconClass} aria-label={`J4 ${t("serial.clear")}`} title={t("serial.clear")} onClick={clear}><Trash2 size={14} /></button>
+          <button type="button" className={iconClass} aria-label={`J4 ${t("serial.fullscreen")}`} title={t("serial.fullscreen")} onClick={() => {
+            void (document.fullscreenElement === panelRef.current ? document.exitFullscreen() : panelRef.current?.requestFullscreen())?.catch(() => {});
+          }}><Maximize2 size={14} /></button>
         </div>
       </div>
 
-      {error && (
-        <div role="alert" className="border-b border-danger/30 bg-danger/10 px-3 py-2 text-xs">
-          <p className="break-words font-medium text-danger">{error}</p>
-          {showLinuxSerialHelp && (
-            <div className="mt-2 max-w-[72ch] text-ink">
-              <p className="font-semibold">{t("serial.linuxPermissionTitle")}</p>
-              <p className="mt-1 text-ink-dim">{t("serial.linuxPermissionBody")}</p>
-              <p className="mt-1 text-ink-dim">{t("serial.linuxPermissionDevices")}</p>
-              <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
-                <code className="min-w-0 flex-1 overflow-x-auto rounded-md border border-line/80 bg-panel px-2 py-1.5 text-[11px] text-ink">
-                  {LINUX_SERIAL_PERMISSION_COMMAND}
-                </code>
-                <Button
-                  variant="default"
-                  className="min-h-8 shrink-0 rounded-md px-2 py-1 text-[11px]"
-                  onClick={() => void copyLinuxSerialFix()}
-                >
-                  <Copy size={12} />
-                  {serialFixCopyState === "copied"
-                    ? t("serial.linuxPermissionCopied")
-                    : serialFixCopyState === "failed"
-                      ? t("serial.linuxPermissionCopyFailed")
-                      : t("serial.linuxPermissionCopy")}
-                </Button>
-              </div>
-              <p className="mt-2 text-ink-dim">{t("serial.linuxPermissionRestart")}</p>
-              <p className="mt-1 text-ink-dim">{t("serial.linuxPermissionBusy")}</p>
-            </div>
-          )}
+      {showConfig && <form className="space-y-3 border-b border-line/70 bg-panel2/40 p-3 text-xs" onSubmit={(event) => {
+        event.preventDefault(); if (draft && baudValid) void session.configure({ ...draft, baud: Number(draft.baud) }).catch(() => {});
+      }}>
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="flex flex-col gap-1 text-ink-dim">{t("serial.baud")}
+            <input type="number" inputMode="numeric" min={J4_SERIAL_BAUD_MIN} max={J4_SERIAL_BAUD_MAX} step={1}
+              list={baudPresetsId} aria-label={`J4 ${t("serial.baud")}`} aria-invalid={draft !== null && !baudValid || undefined}
+              aria-describedby={draft !== null && !baudValid ? baudErrorId : undefined}
+              className={`${selectClass} w-36 font-mono`} value={draft?.baud ?? ""} disabled={!draft || snapshot.configuring}
+              onChange={(event) => setDraft((value) => value && ({ ...value, baud: event.target.value }))} />
+            <datalist id={baudPresetsId}>{J4_SERIAL_BAUD_RATES.map((baud) => <option key={baud} value={baud}>{baud.toLocaleString()}</option>)}</datalist>
+          </label>
+          <label className="flex flex-col gap-1 text-ink-dim">{t("serial.dataBits")}<select className={selectClass} value={draft?.data_bits ?? 8} disabled={!draft || snapshot.configuring} onChange={(event) => setDraft((value) => value && ({ ...value, data_bits: Number(event.target.value) as J4SerialConfig["data_bits"] }))}>
+            {[5, 6, 7, 8].map((bits) => <option key={bits} value={bits}>{bits}</option>)}
+          </select></label>
+          <label className="flex flex-col gap-1 text-ink-dim">{t("serial.parity")}<select className={selectClass} value={draft?.parity ?? "none"} disabled={!draft || snapshot.configuring} onChange={(event) => setDraft((value) => value && ({ ...value, parity: event.target.value as J4SerialConfig["parity"] }))}>
+            <option value="none">{t("serial.parity.none")}</option><option value="odd">{t("serial.parity.odd")}</option><option value="even">{t("serial.parity.even")}</option>
+          </select></label>
+          <label className="flex flex-col gap-1 text-ink-dim">{t("serial.stopBits")}<select className={selectClass} value={draft?.stop_bits ?? 1} disabled={!draft || snapshot.configuring} onChange={(event) => setDraft((value) => value && ({ ...value, stop_bits: Number(event.target.value) as 1 | 2 }))}>
+            <option value="1">1</option><option value="2">2</option>
+          </select></label>
+          <label className="flex flex-col gap-1 text-ink-dim">{t("serial.flowControl")}<select className={selectClass} value={draft?.flow_control ?? "none"} disabled={!draft || snapshot.configuring} onChange={(event) => setDraft((value) => value && ({ ...value, flow_control: event.target.value as J4SerialConfig["flow_control"] }))}>
+            <option value="none">{t("serial.none")}</option>
+          </select></label>
+          <Button type="submit" variant="default" className="min-h-10 text-xs" disabled={!connected || !draft || !baudValid || snapshot.configuring || snapshot.pendingWrites > 0 || automationActive || snapshot.serial?.read_only || snapshot.serial?.state === "faulted"}>
+            {t(snapshot.configuring ? "serial.configuring" : "serial.applyConfig")}
+          </Button>
         </div>
-      )}
-      {logCacheError && (
-        <div className="border-b border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn">
-          {t("serial.logCacheUnavailable").replaceAll("{error}", logCacheError)}
-        </div>
-      )}
-
-      <div
-        ref={terminalPanelRef}
-        className="flex min-h-0 flex-1 flex-col bg-terminal fullscreen:h-screen fullscreen:w-screen"
-      >
-        <div
-          ref={terminalHostRef}
-          role="application"
-          aria-label={`${channelLabel} ${t("serial.terminalAria")}`}
-          tabIndex={0}
-          onClick={() => termRef.current?.focus()}
-          className={`${fillHeight ? "min-h-[360px] flex-1" : compact ? "h-[clamp(400px,52vh,620px)] shrink-0" : "h-[clamp(480px,62vh,760px)] shrink-0"} terminal-host min-w-0 overflow-hidden bg-terminal p-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/40 fullscreen:h-auto fullscreen:flex-1 [&_.xterm]:h-full [&_.xterm]:max-w-full`}
-        />
-
-        <div className="flex min-h-9 flex-wrap items-center gap-x-4 gap-y-1 border-t border-line/70 bg-terminal px-3 py-1.5 text-[10px] text-ink-dim transition-colors">
-          <span>{
-            automationActive
-              ? t("serial.automationInputLocked")
-              : brokerWriteLocked
-                ? t("serial.brokerInputLocked")
-                : source
-                  ? t("serial.directInput")
-                  : t("serial.connectToInput")
-          }</span>
-          <span className="font-mono" title={t("serial.logCacheHint")}>{t("serial.logCached")} {formatBytes(cachedLogBytes)}</span>
-          <span className="ml-auto font-mono">RX {rxBytes.toLocaleString()}</span>
-          <span className="font-mono">TX {txBytes.toLocaleString()}</span>
-          <button type="button" disabled={!source || inputLocked} onClick={() => void enqueueSerial("\u0003")} className="rounded border border-line/80 px-1.5 py-0.5 font-mono text-ink-dim transition-colors hover:bg-panel2 hover:text-ink disabled:opacity-30">Ctrl-C</button>
-        </div>
+        {draft && !baudValid && <p id={baudErrorId} role="alert" className="text-danger">{t("serial.invalidBaud", { min: J4_SERIAL_BAUD_MIN, max: J4_SERIAL_BAUD_MAX })}</p>}
+        <p className="text-ink-dim">{t("serial.baudRange", { min: J4_SERIAL_BAUD_MIN, max: J4_SERIAL_BAUD_MAX })}</p>
+        <p className="text-ink-dim">{t("serial.sharedConfig")}{snapshot.serial ? ` · ${t("serial.generation")} ${snapshot.serial.generation}` : ""}</p>
+        {snapshot.serial?.dtr && <p role="status" className="text-warn">{t("serial.dtrActive")}</p>}
+      </form>}
+      {errorText && <div role="alert" className={`break-words border-b px-3 py-2 text-xs ${snapshot.phase === "unavailable" || snapshot.error?.code === "backpressure" ? "border-warn/30 bg-warn/10 text-warn" : "border-danger/30 bg-danger/10 text-danger"}`}>{errorText}</div>}
+      {(snapshot.droppedBytes > 0 || localDropped > 0) && <p role="status" className="border-b border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn">{t("serial.dropped").replaceAll("{bytes}", formatBytes(snapshot.droppedBytes + localDropped))}</p>}
+      {/* addon-fit measures the mount's computed size, not its content box.
+          Keep visual padding outside that measurement area. */}
+      <div data-testid="serial-terminal-frame" onClick={() => termRef.current?.focus()}
+        className={`${fillHeight ? "min-h-[360px] flex-1" : "h-[clamp(400px,62vh,760px)] shrink-0"} min-w-0 overflow-hidden bg-terminal p-2`}>
+        <div ref={hostRef} role="application" aria-label={`J4 ${t("serial.terminalAria")}`} tabIndex={0}
+          className="terminal-host h-full w-full min-h-0 min-w-0 overflow-hidden bg-terminal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/40 [&_.xterm]:h-full [&_.xterm]:max-w-full" />
       </div>
+      <footer className="flex min-h-10 flex-wrap items-center gap-x-4 gap-y-1 border-t border-line/70 px-3 py-2 text-[10px] text-ink-dim">
+        <span aria-live="polite">{t(inputHint)}</span>
+        <span className="font-mono" title={t("serial.logCacheHint")}>{t("serial.logCached")} {formatBytes(logBytes)}</span>
+        <span className="ml-auto font-mono">RX {snapshot.rxBytes.toLocaleString()}</span><span className="font-mono">TX {snapshot.txBytes.toLocaleString()}</span>
+        <button type="button" disabled={readOnly} onClick={() => { void session.writeManual("\u0003").catch(() => {}); }} className="min-h-8 rounded border border-line/70 px-2 font-mono disabled:opacity-30">Ctrl-C</button>
+      </footer>
     </section>
   );
-});
+}

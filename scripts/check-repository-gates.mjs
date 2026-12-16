@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkHilContracts } from "./repository-gates/hil-contracts.mjs";
-import { checkWorkflowContracts } from "./repository-gates/workflow-contracts.mjs";
+import { checkWorkflowContracts, firmwareRebuildDependencies } from "./repository-gates/workflow-contracts.mjs";
 
 export const POLICY_FILES = Object.freeze([
   ".github/workflows/build.yml",
@@ -15,6 +15,7 @@ export const POLICY_FILES = Object.freeze([
   "apps/radxa_linkr_debugger/CMakeLists.txt",
   "apps/radxa_linkr_debugger/prj.conf",
   "apps/radxa_linkr_debugger/sections-ram.ld",
+  "apps/radxa_linkr_debugger/sections-rom.ld",
   "apps/radxa_linkr_debugger/src/linkr_debugger_capture_arena.c",
   "apps/radxa_linkr_debugger/src/linkr_debugger_capture_arena.h",
   "apps/radxa_linkr_debugger/src/linkr_debugger_control.c",
@@ -41,6 +42,7 @@ export const POLICY_FILES = Object.freeze([
   "debian/control",
   "debian/rules",
   "packaging/radxa-linkr-debugger.desktop",
+  "packaging/udev/70-linkr-webusb.rules",
   "packaging/redhat/radxa-linkr-debugger.spec",
   "packaging/archlinux/PKGBUILD",
   "web/public/linkr-mark.svg",
@@ -50,6 +52,12 @@ const REQUIRED_GATE_NEEDS = Object.freeze([
   "source", "version-gate", "decoder", "nix", "web", "desktop-release", "scripts", "windows-installer",
   "firmware", "host-cli", "host-tools", "skill-bundle",
 ]);
+
+const WEBUSB_UDEV_RULE = [
+  "# Allow the active local desktop user to read Linkr WebUSB landing-page descriptors.",
+  'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2fe3", ATTR{idProduct}=="db01", TAG+="uaccess"',
+  "",
+].join("\n");
 
 function job(workflow, name) {
   const body = workflow.slice(Math.max(0, workflow.search(/^jobs:\s*$/m)));
@@ -101,6 +109,7 @@ function hasOnlyConfigValue(source, key, value) {
 
 function firmwareMemoryCaptureContract({
   appCmake,
+  sectionsRom,
   sectionsRam,
   captureArenaHeader,
   captureArenaSource,
@@ -120,25 +129,27 @@ function firmwareMemoryCaptureContract({
     ["CONFIG_NET_BUF_RX_COUNT", "64"],
     ["CONFIG_NET_BUF_TX_COUNT", "64"],
     ["CONFIG_HEAP_MEM_POOL_SIZE", "49152"],
-    ["CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE", "2400"],
+    ["CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE", "4096"],
     ["CONFIG_NET_IPV6", "n"],
-    ["CONFIG_I2C", "n"],
+    ["CONFIG_I2C", "y"],
     ["CONFIG_SPI", "n"],
     ["CONFIG_MAIN_STACK_SIZE", "2048"],
   ];
   const captureArena = /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN\s+32768U\b/.test(captureArenaHeader)
-    && /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_WS_SAMPLE_RING_BYTES\s+30720U\b/.test(captureArenaHeader)
-    && /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_BYTES\s+65672U\b/.test(captureArenaHeader)
-    && /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES\s+16624U\b/.test(captureArenaHeader)
+    && /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_WS_SAMPLE_RING_BYTES\s+43008U\b/.test(captureArenaHeader)
+    && /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_BYTES\s+136U\b/.test(captureArenaHeader)
+    && /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES\s+16480U\b/.test(captureArenaHeader)
     && /#define\s+LINKR_DEBUGGER_CAPTURE_ARENA_BURST_TOTAL_BYTES\s+144184U\b/.test(captureArenaHeader)
     && /LINKR_DEBUGGER_CAPTURE_ARENA_BYTES\s*\\?[\s\S]*LINKR_DEBUGGER_CAPTURE_ARENA_NORMAL_BYTES/.test(captureArenaHeader)
     && /static\s+uint8_t\s+linkr_debugger_capture_arena\s*\[\s*LINKR_DEBUGGER_CAPTURE_ARENA_BYTES\s*\]\s*__aligned\(\s*LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN\s*\)/.test(captureArenaSource)
-    && /max\(normal,\s*burst\)=148856 B/.test(logicAnalyzerDoc);
+    && /max\(normal,\s*burst\)=144184 B/.test(logicAnalyzerDoc);
   const linker = /zephyr_linker_sources\(\s*RAM_SECTIONS\s+SORT_KEY\s+0\s+sections-ram\.ld\s*\)/.test(appCmake)
-    && /SECTION_PROLOGUE\(\s*\.bss\.pre_capture\s*,\s*\(\s*NOLOAD\s*\)[\s\S]*?KEEP\(\s*\*\(\s*\.bss\.pre_capture\.sigrok_runtime\s*\)\s*\)[\s\S]*?KEEP\(\s*\*\(\s*\.bss\.pre_capture\.ws_clients\s*\)\s*\)[\s\S]*?GROUP_NOLOAD_LINK_IN\(\s*RAMABLE_REGION\s*,\s*RAMABLE_REGION\s*\)[\s\S]*?ASSERT\(\s*SIZEOF\(\s*\.bss\.pre_capture\s*\)\s*==\s*0xDA40/.test(sectionsRam)
+    && /SECTION_PROLOGUE\(\s*\.bss\.pre_capture\s*,\s*\(\s*NOLOAD\s*\)[\s\S]*?KEEP\(\s*\*\(\s*\.bss\.pre_capture\.sigrok_runtime\s*\)\s*\)[\s\S]*?KEEP\(\s*\*\(\s*\.bss\.pre_capture\.ws_clients\s*\)\s*\)[\s\S]*?GROUP_NOLOAD_LINK_IN\(\s*RAMABLE_REGION\s*,\s*RAMABLE_REGION\s*\)[\s\S]*?ASSERT\(\s*SIZEOF\(\s*\.bss\.pre_capture\s*\)\s*==\s*0xDA80/.test(sectionsRam)
     && /ASSERT\(\s*__data_region_end\s*<=\s*0x20010000/.test(sectionsRam)
     && /ASSERT\(\s*__bss_start\s*==\s*0x20010000/.test(sectionsRam)
     && /ASSERT\(\s*\(\s*__bss_start\s*&\s*0x7fff\s*\)\s*==\s*0/.test(sectionsRam);
+  const imageBudget = /ASSERT\(\s*_flash_used\s*<=\s*0xCBFD8\s*,\s*"[^"]*8192\s+B\s+of\s+843736\s+B[^"]*"\s*\)/.test(sectionsRom)
+    && /ASSERT\(\s*_image_ram_size\s*<=\s*0x7A000\s*,\s*"[^"]*32768\s+B\s+of\s+532480\s+B[^"]*"\s*\)/.test(sectionsRam);
   const sigrok = /#define\s+LINKR_DEBUGGER_SIGROK_LINKR_RING_BUFFER_BYTES\s+32768U\b/.test(sigrokHeader)
     && /#define\s+LINKR_DEBUGGER_SIGROK_LINKR_STREAM_QDEPTH_LIMIT\s+32U\b/.test(sigrokHeader)
     && /#define\s+LINKR_DEBUGGER_SIGROK_LINKR_WS_DATA_SLOT_COUNT\s+4U\b/.test(sigrokHeader)
@@ -153,23 +164,31 @@ function firmwareMemoryCaptureContract({
     && /BUILD_ASSERT\(\s*sizeof\(\s*linkr_debugger_sigrok_linkr_runtime\s*\)\s*==\s*27168U\s*\)/.test(sigrokSource)
     && /memset\(\s*&linkr_debugger_sigrok_linkr_runtime\s*,\s*0\s*,\s*sizeof\(\s*linkr_debugger_sigrok_linkr_runtime\s*\)\s*\)\s*;[\s\S]*?linkr_debugger_sigrok_linkr_runtime\.listen_fd\s*=\s*-1\s*;[\s\S]*?linkr_debugger_sigrok_linkr_runtime\.client_fd\s*=\s*-1\s*;[\s\S]*?linkr_debugger_sigrok_linkr_runtime\.next_sequence_id\s*=\s*1U\s*;[\s\S]*?k_(?:fifo|mutex|sem)_init\(/.test(sigrokSource)
     && /K_THREAD_STACK_DEFINE\(\s*server_stack\s*,\s*2048U\s*\)/.test(sigrokSource);
+  const wsClientBody = wsSource.match(/struct\s+linkr_debugger_ws_client\s*\{([\s\S]*?)\n\};/)?.[1] ?? "";
   const ws = /#define\s+LINKR_DEBUGGER_WS_MAX_CLIENTS\s+4\b/.test(wsHeader)
-    && /#define\s+LINKR_DEBUGGER_WS_SEND_BUFFER_SIZE\s+6144\b/.test(wsSource)
+    && /#define\s+LINKR_DEBUGGER_WS_SEND_BUFFER_SIZE\s+6144U?\b/.test(wsSource)
     && /Z_GENERIC_SECTION\(\s*\.bss\.pre_capture\.ws_clients\s*\)/.test(wsSource)
     && !/section\(\s*"\.bss\.pre_capture\.ws_clients"\s*\)/.test(wsSource)
-    && /BUILD_ASSERT\(\s*sizeof\(\s*linkr_debugger_ws_clients\s*\)\s*==\s*28704U\s*\)/.test(wsSource)
+    && /BUILD_ASSERT\(\s*sizeof\(\s*linkr_debugger_ws_clients\s*\)\s*==\s*28768U\s*\)/.test(wsSource)
+    && /static\s+struct\s+linkr_debugger_ws_client_sidecar\s+linkr_debugger_ws_client_sidecars\s*\[\s*LINKR_DEBUGGER_WS_SIDECAR_COUNT\s*\]\s*;/.test(wsSource)
+    && !/linkr_debugger_ws_client_sidecars[\s\S]{0,80}Z_GENERIC_SECTION/.test(wsSource)
+    && /BUILD_ASSERT\(\s*sizeof\(\s*struct\s+linkr_debugger_ws_client_sidecar\s*\)\s*==\s*1096U/.test(wsSource)
+    && /BUILD_ASSERT\(\s*sizeof\(\s*linkr_debugger_ws_client_sidecars\s*\)\s*==\s*4384U/.test(wsSource)
+    && !/(?:rx_assembly|serial_pending|serial_signature|serial_last_drops|stream_mode|serial_state_valid)/.test(wsClientBody)
+    && /linkr_debugger_ws_sidecar\s*\([^)]*client[^)]*\)\s*\{[\s\S]{0,240}__ASSERT_NO_MSG\(\s*client->slot\s*<\s*LINKR_DEBUGGER_WS_SIDECAR_COUNT\s*\)/.test(wsSource)
     && /memset\(\s*linkr_debugger_ws_clients\s*,\s*0\s*,\s*sizeof\(\s*linkr_debugger_ws_clients\s*\)\s*\)\s*;[\s\S]*?k_mutex_init\(/.test(wsSource)
+    && /memset\(\s*linkr_debugger_ws_client_sidecars\s*,\s*0\s*,\s*sizeof\(\s*linkr_debugger_ws_client_sidecars\s*\)\s*\)/.test(wsSource)
     && /K_THREAD_STACK_DEFINE\(\s*linkr_debugger_adc_sampler_stack\s*,\s*2048\s*\)/.test(wsSource);
   const stacks = /#define\s+LINKR_DEBUGGER_LA_STREAM_THREAD_STACK_SIZE\s+2048U\b/.test(logicAnalyzerSource)
     && /K_THREAD_STACK_DEFINE\(\s*la_stream_ring_thread_stack\s*,\s*LINKR_DEBUGGER_LA_STREAM_THREAD_STACK_SIZE\s*\)/.test(logicAnalyzerSource)
     && /K_THREAD_STACK_DEFINE\(\s*la_stream_ring_consumer_thread_stack\s*,\s*LINKR_DEBUGGER_LA_STREAM_THREAD_STACK_SIZE\s*\)/.test(logicAnalyzerSource)
     && /K_THREAD_STACK_DEFINE\(\s*linkr_debugger_watchdog_supervisor_stack\s*,\s*1024\s*\)/.test(controlSource);
-  return captureArena && linker && sigrok && ws && stacks
+  return captureArena && linker && imageBudget && sigrok && ws && stacks
     && configValues.every(([key, value]) => hasOnlyConfigValue(prjConfig, key, value))
     && /Local\s+unit tests and CI gates are not HIL/.test(docsIndex);
 }
 
-function nativePackageReleaseContract({ release, nightly, nativePackages, nixPackage, desktopEntry, desktopIcon, debianControl, debianRules, rpmSpec, pkgbuild }) {
+function nativePackageReleaseContract({ release, nightly, nativePackages, flake, nixPackage, desktopEntry, desktopIcon, webusbUdevRule, debianControl, debianRules, rpmSpec, pkgbuild }) {
   const firmwareFiles = [
     "radxa-linkr-debugger-rp2350.uf2",
     "radxa-linkr-debugger-rp2350-ota.bin",
@@ -251,11 +270,63 @@ function nativePackageReleaseContract({ release, nightly, nativePackages, nixPac
     && archCli.includes("$pkgdir/usr/share/icons/hicolor/scalable/apps/radxa-linkr-debugger.svg");
   const nixDesktop = nixPackage.includes("$out/share/applications/radxa-linkr-debugger.desktop")
     && nixPackage.includes("$out/share/icons/hicolor/scalable/apps/radxa-linkr-debugger.svg");
+  const udevRuleName = "70-linkr-webusb.rules";
+  const udevRuleInstallPath = `usr/lib/udev/rules.d/${udevRuleName}`;
+  const canonicalUdevRule = webusbUdevRule === WEBUSB_UDEV_RULE;
+  const debianUdevRule = debianRules.includes(`install -Dm644 packaging/udev/${udevRuleName}`)
+    && debianRules.includes(`debian/radxa-linkr-debuggerctl/${udevRuleInstallPath}`)
+    && !debianRules.includes(`debian/radxa-linkr-debugger-firmware/${udevRuleInstallPath}`);
+  const rpmFirmwareFiles = rpmSpec.slice(rpmSpec.indexOf("%files -n radxa-linkr-debugger-firmware"));
+  const rpmUdevInstallPaths = [
+    `%{buildroot}/usr/lib/udev/rules.d/${udevRuleName}`,
+    `%{buildroot}%{_prefix}/lib/udev/rules.d/${udevRuleName}`,
+    `%{buildroot}%{_udevrulesdir}/${udevRuleName}`,
+  ];
+  const rpmUdevFilePaths = [
+    `/usr/lib/udev/rules.d/${udevRuleName}`,
+    `%{_prefix}/lib/udev/rules.d/${udevRuleName}`,
+    `%{_udevrulesdir}/${udevRuleName}`,
+  ];
+  const rpmUdevRule = rpmSpec.includes(`install -Dm644 packaging/udev/${udevRuleName}`)
+    && rpmUdevInstallPaths.some((destination) => rpmSpec.includes(destination))
+    && rpmUdevFilePaths.some((destination) => rpmMainFiles.includes(destination))
+    && !rpmFirmwareFiles.includes(udevRuleName);
+  const archUdevRule = archCli.includes(`packaging/udev/${udevRuleName}`)
+    && archCli.includes(`$pkgdir/${udevRuleInstallPath}`)
+    && !pkgbuild.slice(archFirmwareStart).includes(udevRuleName);
+  const nixTopLevel = nixPackage.slice(nixPackage.indexOf("stdenvNoCC.mkDerivation"));
+  const nixUdevSource = `\${../packaging/udev/${udevRuleName}}`;
+  const nixUdevRule = nixTopLevel.includes(nixUdevSource)
+    && nixTopLevel.includes(`$out/lib/udev/rules.d/${udevRuleName}`)
+    && nixPackage.split(`../packaging/udev/${udevRuleName}`).length === 2;
+  const nixUdevVerification = flake.includes(`$package/lib/udev/rules.d/${udevRuleName}`)
+    && flake.includes(`stat" -c '%a' "$udev_rule")" = 444`)
+    && flake.includes(`cmp" \${./packaging/udev/${udevRuleName}} "$udev_rule"`);
+  const nativeUdevVerification = [
+    "native-package-files-debian-firmware.txt",
+    "native-package-files-rpm-firmware.txt",
+    "native-package-files-arch-firmware.txt",
+    `usr/lib/udev/rules.d/${udevRuleName}`,
+    `cmp packaging/udev/${udevRuleName}`,
+    `stat -c '%a' "$deb_extract/usr/lib/udev/rules.d/${udevRuleName}"`,
+    `sha256sum /work/app/packaging/udev/${udevRuleName}`,
+    `expected=$(sha256sum "/work/app/packaging/udev/${udevRuleName}" | cut -d" " -f1)`,
+    `actual=$(sha256sum "$extract/usr/lib/udev/rules.d/${udevRuleName}" | cut -d" " -f1)`,
+    `test "$actual" = "$expected"`,
+    `stat -c "%a" "$extract/usr/lib/udev/rules.d/${udevRuleName}"`,
+  ].every((marker) => nativePackages.includes(marker))
+    && /for listing in "\$deb_cli_listing" "\$rpm_cli_listing" "\$arch_cli_listing"/.test(nativePackages)
+    && /for listing in "\$deb_firmware_listing" "\$rpm_firmware_listing" "\$arch_firmware_listing"/.test(nativePackages)
+    && nativePackages.includes(`grep -q 'usr/lib/udev/rules.d/${udevRuleName}' "$listing"`)
+    && nativePackages.includes("usr/lib/udev/rules.d/|web/")
+    && /test "\$2" = 0100644/.test(nativePackages);
   return twoPackages && payloads && noBundledDesktopRuntime && nativeTools
     && compatibilityBaselines && sourceNaming && sourceLineage
     && sourceChecksums && exactArchOutputs && releaseAssets && sharedArtifact
     && desktopPackageVerification && desktopFields && desktopSources
-    && debianDesktop && rpmDesktop && archDesktop && nixDesktop;
+    && debianDesktop && rpmDesktop && archDesktop && nixDesktop
+    && canonicalUdevRule && debianUdevRule && rpmUdevRule && archUdevRule
+    && nixUdevRule && nixUdevVerification && nativeUdevVerification;
 }
 
 export function checkRepositoryGateContents(contents) {
@@ -278,6 +349,7 @@ export function checkRepositoryGateContents(contents) {
   const buildEn = contents.get("docs/developer/build.md") ?? "";
   const buildZh = contents.get("docs/developer/build.zh-CN.md") ?? "";
   const appCmake = contents.get("apps/radxa_linkr_debugger/CMakeLists.txt") ?? "";
+  const sectionsRom = contents.get("apps/radxa_linkr_debugger/sections-rom.ld") ?? "";
   const sectionsRam = contents.get("apps/radxa_linkr_debugger/sections-ram.ld") ?? "";
   const captureArenaHeader = contents.get("apps/radxa_linkr_debugger/src/linkr_debugger_capture_arena.h") ?? "";
   const captureArenaSource = contents.get("apps/radxa_linkr_debugger/src/linkr_debugger_capture_arena.c") ?? "";
@@ -296,6 +368,7 @@ export function checkRepositoryGateContents(contents) {
   const debianControl = contents.get("debian/control") ?? "";
   const debianRules = contents.get("debian/rules") ?? "";
   const desktopEntry = contents.get("packaging/radxa-linkr-debugger.desktop") ?? "";
+  const webusbUdevRule = contents.get("packaging/udev/70-linkr-webusb.rules") ?? "";
   const desktopIcon = contents.get("web/public/linkr-mark.svg") ?? "";
   const rpmSpec = contents.get("packaging/redhat/radxa-linkr-debugger.spec") ?? "";
   const pkgbuild = contents.get("packaging/archlinux/PKGBUILD") ?? "";
@@ -338,6 +411,15 @@ export function checkRepositoryGateContents(contents) {
       || !exact(needs(job(nightly, "nightly-assets")), ["native-packages"])
       || !exact(needs(job(nightly, "publish-nightly")), ["nightly-assets"])) {
     fail(failures, "G06", ".github/workflows/nightly.yml", "nightly publication must follow validation and the same native package workflow as tagged releases");
+  }
+  for (const [surface, workflow, name] of [
+    [".github/workflows/build.yml", build, "firmware"],
+    [".github/workflows/release.yml", release, "release"],
+    [".github/workflows/nightly.yml", nightly, "nightly-assets"],
+  ]) {
+    if (!firmwareRebuildDependencies(job(workflow, name))) {
+      fail(failures, "G20", surface, `${name} must install and verify Zopfli before west build`);
+    }
   }
   if (!/both `main` and `dev`[\s\S]*must require pull requests[\s\S]*reject direct pushes[\s\S]*`Required repository gate`/.test(agents)
       || !/block force pushes and branch\s+deletion/.test(agents)) {
@@ -429,14 +511,14 @@ export function checkRepositoryGateContents(contents) {
     fail(failures, "G17", "docs/testing/scripts/web-ota-hil.sh", "negative full-body OTA uploads must use UPLOAD_TIMEOUT while status and OTA control requests use SHORT_TIMEOUT");
   }
   if (!firmwareMemoryCaptureContract({
-    appCmake, sectionsRam, captureArenaHeader, captureArenaSource, controlSource,
+    appCmake, sectionsRom, sectionsRam, captureArenaHeader, captureArenaSource, controlSource,
     logicAnalyzerSource, logicAnalyzerDoc, sigrokHeader, sigrokSource, wsHeader,
     wsSource, prjConfig, docsIndex,
   })) {
-    fail(failures, "G18", "apps/radxa_linkr_debugger/{CMakeLists.txt,sections-ram.ld,prj.conf,src/*} + docs/{README.md,reference/logic-analyzer.md}", "firmware memory and capture layout must retain approved capacities, pre-capture NOBITS initialization, stack targets, disabled features, and non-HIL documentation");
+    fail(failures, "G18", "apps/radxa_linkr_debugger/{CMakeLists.txt,sections-rom.ld,sections-ram.ld,prj.conf,src/*} + docs/{README.md,reference/logic-analyzer.md}", "firmware memory and capture layout must retain approved flash/RAM image reserve budgets, capacities, pre-capture NOBITS initialization, stack targets, disabled features, and non-HIL documentation");
   }
-  if (!nativePackageReleaseContract({ release, nightly, nativePackages, nixPackage, desktopEntry, desktopIcon, debianControl, debianRules, rpmSpec, pkgbuild })) {
-    fail(failures, "G19", "debian/ + nix/ + packaging/{redhat,archlinux}/ + .github/workflows/{native-packages,release,nightly}.yml", "Debian/RPM/Arch must emit separate CLI and safe complete-firmware packages without Web/Host/tray payloads; Nix must install the shared launcher; release workflows must publish all six native package families");
+  if (!nativePackageReleaseContract({ release, nightly, nativePackages, flake, nixPackage, desktopEntry, desktopIcon, webusbUdevRule, debianControl, debianRules, rpmSpec, pkgbuild })) {
+    fail(failures, "G19", "debian/ + nix/ + packaging/{udev,redhat,archlinux}/ + .github/workflows/{native-packages,release,nightly}.yml", "Debian/RPM/Arch must emit separate CLI and safe complete-firmware packages, install the canonical scoped WebUSB udev rule only in CLI packages, and exclude Web/Host/tray payloads; Nix must install the launcher and rule; release workflows must publish all six native package families");
   }
   if (!/release_notes="docs\/releases\/\$\{RELEASE_TAG%%-\*\}\.md"/.test(release)
       || !/release_flags=\(\)/.test(release)

@@ -24,9 +24,23 @@ Boot-time default state (power rails on/off, switch/mux routes, GPIO directions)
 belongs to the firmware side — either in Device Tree (`regulator-boot-off`,
 `gpio` initial states) or in firmware init code. The host CLI/TUI must read and
 reflect the actual hardware state via status polling instead of imposing its own
-defaults. When defaults are coordinated across multiple outputs (e.g. USB mux
-route must match `vdd_5v` regulator state at boot), make them consistent in the
-firmware boot path, not in the client.
+defaults. When defaults are coordinated across multiple outputs, make them
+consistent in the firmware boot path, not in the client. On x1.2, `vdd_5v` is
+independent and there is no USB mux route.
+
+### SDA/SCL electrical safety
+
+- Shared PIO I2C SCL (GP20) and SDA (GP21) must have **no internal pull-up or
+  pull-down** (`bias-disable`, PUE=0, PDE=0).
+- Keep output latches at zero. Only use output enable / PINDIRS to pull LOW
+  or release to high impedance; **never actively drive HIGH**, even briefly.
+- Preserve these invariants during initialization, pinctrl/mux changes,
+  transfers, NAK cleanup, timeout, recovery, and rearm. Force physical OE off
+  and disable pulls before pinctrl can remove pad isolation.
+- Never enable internal pulls or push-pull HIGH to fix idle levels, rise time,
+  communication failures, or higher bus rates. Pull-ups belong to hardware.
+- ADC0/PD access gating does not isolate the bus or eliminate static current
+  paths through external pull-ups or unpowered devices.
 
 ## Upstream/public repository boundaries
 
@@ -117,6 +131,29 @@ radxa-linkr-debuggerctl ota confirm
 - 解决：使用 `radxa-linkr-debugger-rp2350-ota.bin` 文件
 
 ## HIL functional test requirements
+
+After every flash, board startup, or reboot, the first hardware mutation once
+the control transport is ready must enable `5v_out`. The default `full` or
+externally powered HIL profile must then request fixed PD 20 V and verify the
+enabled 5 V rail with valid INA226 voltage/current data. Stop that profile if
+its preflight cannot pass. These are HIL fixture steps, not firmware boot defaults.
+
+When the user explicitly states that PD power is removed or authorizes excluding
+PD20-related power tests, a recorded `usb-only` profile may instead validate the
+USB-powered control plane without PD20 or externally supplied 5 V/INA preflight:
+
+- Preserve the first host hardware mutation `5v_out=on` and read back its logical
+  state after every startup. Do not request a PD voltage in this profile.
+- Allow USB enumeration/descriptors/BOS/GET_URL, NCM HTTP/WS control-plane and
+  read-only status, control CDC fallback, watchdog status, normal reboot,
+  HTTP/CDC BOOTSEL and combined-UF2 recovery.
+- Do not run PD, rail/load, ADC/INA accuracy, power capture, externally powered
+  target or GPIO-drive tests, or add rail/route mutations beyond the first
+  `5v_out` fixture action. An absent external voltage is not a power-test PASS.
+- Record the user's authorization, target, firmware, power conditions and
+  `usb-only` scope. Mark excluded power/PD/ADC items untested or not applicable;
+  never claim full HIL passed. Restore the default preflight when those features
+  are in scope. Follow `docs/testing/hil-functional-test-spec.md`.
 
 Firmware and host control logic changes must not be considered complete based only on compilation, static analysis, or unit tests. When a change affects real hardware behavior, the author must also perform a board-level HIL functional test.
 

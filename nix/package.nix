@@ -4,6 +4,7 @@
 , buildNpmPackage
 , cacert
 , installShellFiles
+, util-linux
 , lld
 , pkg-config
 , udev
@@ -23,6 +24,8 @@ let
       ../cmd-ng
       ../host-tools
       ../web
+      # CLI wire-contract tests include the firmware's golden response fixture.
+      ../apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_http_net.c
       ../packaging/radxa-linkr-debugger.desktop
       ../skills/radxa-linkr-debugger
       ../docs/reference/openocd/README.md
@@ -35,7 +38,7 @@ let
     inherit version src;
 
     cargoRoot = "cmd-ng";
-    cargoHash = "sha256-fF0hOW3MExveRvJCzfAOV44gn8XhNv93P6xVrNzzp8o=";
+    cargoHash = "sha256-FQwF7Tbv7xYioDTHqEQw6204WeAKkK5skRh7M7Coqog=";
     buildAndTestSubdir = "cmd-ng";
 
     nativeBuildInputs = [
@@ -47,6 +50,8 @@ let
       cacert
       udev
     ];
+
+    nativeCheckInputs = lib.optionals stdenvNoCC.hostPlatform.isLinux [ util-linux ];
 
     SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
     NIX_SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
@@ -78,7 +83,7 @@ let
     inherit version src;
 
     cargoRoot = "host-tools";
-    cargoHash = "sha256-WehQDM4mpDfRPIhO5GsoH3TKkH4FH9KAMu9/HUysx4s=";
+    cargoHash = "sha256-vxtOKRzKZbknNQ00AHxBNguwgc6QBIGR1MAW4AImeXA=";
     buildAndTestSubdir = "host-tools";
 
     nativeBuildInputs = [ pkg-config ];
@@ -109,12 +114,14 @@ let
     buildPhase = ''
       runHook preBuild
       export CARGO_TARGET_DIR="$PWD/target"
-      cargo build \
+      cargo rustc \
         --manifest-path web/decoder/Cargo.toml \
         --frozen \
-        --release \
+        --profile wasm-release \
         --target ${wasmTarget} \
         --features wasm \
+        --lib \
+        --crate-type cdylib \
         -j "$NIX_BUILD_CORES"
       runHook postBuild
     '';
@@ -122,10 +129,11 @@ let
     installPhase = ''
       runHook preInstall
       wasm-bindgen \
-        "target/${wasmTarget}/release/radxa_logic_decoder.wasm" \
+        "target/${wasmTarget}/wasm-release/radxa_logic_decoder.wasm" \
         --target web \
         --out-dir "$out" \
         --out-name logic-decoder \
+        --remove-name-section \
         --no-typescript
       runHook postInstall
     '';
@@ -174,6 +182,8 @@ stdenvNoCC.mkDerivation {
 
   installPhase = ''
     runHook preInstall
+    install -Dm644 ${../packaging/udev/70-linkr-webusb.rules} \
+      "$out/lib/udev/rules.d/70-linkr-webusb.rules"
     mkdir -p "$out/bin" "$out/share"
     ln -s ${cli}/bin/radxa-linkr-debuggerctl "$out/bin/radxa-linkr-debuggerctl"
     ln -s radxa-linkr-debuggerctl "$out/bin/rdb"
@@ -188,6 +198,7 @@ stdenvNoCC.mkDerivation {
 
   preFixup = ''
     gappsWrapperArgs+=(
+      --prefix PATH : "${lib.makeBinPath [ util-linux ]}"
       --set LINKR_TRAY_BIN "$out/bin/linkr-tray"
       --set LINKR_WEB_ROOT "$out/share/radxa-linkr-debugger/web"
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ libayatana-appindicator ]}"

@@ -3,7 +3,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdcReading, PowerOutput, SafeGpio, SwitchState } from "@/lib/types";
 import { GpioCard } from "./GpioCard";
+import { layoutForTestGpios } from "@/lib/gpioPhysicalLayout.testFixtures";
+import { x12SwitchesFixture } from "@/lib/switches.testFixtures";
+import { setSwitch } from "@/lib/api";
 import { PowerCard } from "./PowerCard";
+import { NativeAdcCards } from "./NativeAdcCards";
 import { SwitchCard } from "./SwitchCard";
 
 const I18N_TEMPLATES: Record<string, string> = {
@@ -89,12 +93,15 @@ const readings: AdcReading[] = [
     unit: "uA",
     value: 184_000,
     power_enabled: true,
+    voltage_valid: true,
+    voltage_uv: 5_000_000,
   },
   {
     name: "adc3",
     signal: "GP29",
     kind: "voltage",
     unit: "uV",
+    role: "native",
     value: 373_000,
   },
 ];
@@ -104,6 +111,7 @@ describe("hardware control cards", () => {
     document.body.replaceChildren();
     localStorage.clear();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("keeps quick power control compact while exposing live values and the full analysis route", () => {
@@ -111,19 +119,20 @@ describe("hardware control cards", () => {
     const onSet = vi.fn();
     const onOpenDetails = vi.fn();
     const view = render(
-      <PowerCard
+      <><PowerCard
         outputs={outputs}
         readings={readings}
         onSet={onSet}
         onOpenDetails={onOpenDetails}
         disabled
         compact
-      />,
+      /><NativeAdcCards readings={readings} showTrends={false} /></>,
     );
 
     expect(view.host.textContent).toContain("0.184 A");
     expect(view.host.textContent).toContain("0.92 W");
     expect(view.host.textContent).toContain("0.373 V");
+    expect(view.host.querySelector('[data-native-adc="adc3"]')?.textContent).toContain("0.373 V");
     expect(view.host.querySelector('[role="tablist"]')).toBeNull();
     expect(view.host.querySelector('[data-testid="measurement-sparkline"]')).toBeNull();
     const railToggle = view.host.querySelector<HTMLButtonElement>('[role="switch"]');
@@ -136,22 +145,39 @@ describe("hardware control cards", () => {
 
   it("requires confirmation for risky routes and keeps all route writes locked when disabled", () => {
     const switches: SwitchState = {
-      usb: { route: "target", routes: ["pc", "target"], requires_confirm: true },
+      aux: { route: "lane-a", routes: ["lane-a", "lane-b"], requires_confirm: true },
     };
     const onSet = vi.fn();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const view = render(<SwitchCard switches={switches} onSet={onSet} />);
 
-    act(() => button(view.host, "pc").click());
+    act(() => button(view.host, "lane-b").click());
     expect(confirm).toHaveBeenCalledWith("switch.confirm");
     expect(onSet).not.toHaveBeenCalled();
 
     confirm.mockReturnValue(true);
-    act(() => button(view.host, "pc").click());
-    expect(onSet).toHaveBeenCalledWith("usb", "pc");
+    act(() => button(view.host, "lane-b").click());
+    expect(onSet).toHaveBeenCalledWith("aux", "lane-b");
 
     view.rerender(<SwitchCard switches={switches} onSet={onSet} disabled />);
     expect([...view.host.querySelectorAll<HTMLButtonElement>("button")].every((item) => item.disabled)).toBe(true);
+    view.close();
+  });
+
+  it("renders only the x1.2 advertised sd/tf_wp switches and sends no USB switch request", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+    const switches = x12SwitchesFixture();
+    const view = render(<SwitchCard switches={switches} onSet={(name, route) => { void setSwitch(name, route); }} />);
+    expect(view.host.textContent).not.toContain("USB data");
+    const actions = [...view.host.querySelectorAll<HTMLButtonElement>("button")];
+    expect(actions).toHaveLength(4);
+    for (const action of actions) { act(() => action.click()); await flush(); }
+    expect(fetchMock.mock.calls).toHaveLength(4);
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
+      "/api/v1/switch/sd", "/api/v1/switch/sd", "/api/v1/switch/tf_wp", "/api/v1/switch/tf_wp",
+    ]);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith("/switch/usb"))).toBe(false);
     view.close();
   });
 
@@ -169,7 +195,7 @@ describe("hardware control cards", () => {
       layoutColumn: 0,
     };
     const onSet = vi.fn().mockResolvedValue(undefined);
-    const view = render(<GpioCard gpios={[gpio]} onSet={onSet} />);
+    const view = render(<GpioCard gpios={[gpio]} physicalLayout={layoutForTestGpios([gpio])} onSet={onSet} />);
     expect(pinButton(view.host, 12).getAttribute("aria-label")).toContain("gpio.input");
     expect(pinButton(view.host, 12).getAttribute("aria-label")).toContain("gpio.high");
 
@@ -184,26 +210,27 @@ describe("hardware control cards", () => {
     expect(pinButton(view.host, 12).getAttribute("aria-label")).toContain("gpio.high");
 
     // When: the firmware reports the applied state in a new snapshot
-    view.rerender(<GpioCard gpios={[{ ...gpio, direction: "output" }]} onSet={onSet} />);
+    view.rerender(<GpioCard gpios={[{ ...gpio, direction: "output" }]} physicalLayout={layoutForTestGpios([gpio])} onSet={onSet} />);
 
     // Then: the accessible direction tracks the new snapshot
     expect(pinButton(view.host, 12).getAttribute("aria-label")).toContain("gpio.output");
     view.close();
   });
 
-  it("shows input GPIO as read-only in quick controls and locks output toggles offline", () => {
+  it("keeps the full physical pinout read-only offline", () => {
     const gpios: SafeGpio[] = [
       { name: "GP10", pin: 10, note: "output", direction: "output", value: 1 },
       { name: "GP12", pin: 12, note: "input", direction: "input", value: 0 },
     ];
     const onSet = vi.fn();
-    const view = render(<GpioCard gpios={gpios} onSet={onSet} compact disabled stale />);
+    const view = render(<GpioCard gpios={gpios} physicalLayout={layoutForTestGpios(gpios)} onSet={onSet} disabled stale />);
 
     expect(view.host.textContent).toContain("snapshot.readOnly");
-    expect(view.host.textContent).toContain("snapshot.last: gpio.low");
-    const toggles = view.host.querySelectorAll<HTMLButtonElement>('[role="switch"]');
-    expect(toggles).toHaveLength(1);
-    expect(toggles[0]?.disabled).toBe(true);
+    const pins = view.host.querySelectorAll('[role="button"][aria-disabled="true"]');
+    expect(pins).toHaveLength(2);
+    press(pinButton(view.host, 10), "1");
+    press(pinButton(view.host, 12), "i");
+    expect(view.host.querySelector('[role="switch"]')).toBeNull();
     expect(view.host.querySelectorAll("select")).toHaveLength(0);
     expect(onSet).not.toHaveBeenCalled();
     view.close();
@@ -216,7 +243,7 @@ describe("hardware control cards", () => {
       { name: "GP11", pin: 11, note: "uart rx", direction: "input", value: 0, layoutGroup: "J16", layoutLabel: "GP11", layoutRow: 1, layoutColumn: 0 },
       { name: "GP12", pin: 12, note: "camera reset", direction: "input", value: 1, layoutGroup: "J16", layoutLabel: "GP12", layoutRow: 2, layoutColumn: 1 },
     ];
-    const view = render(<GpioCard gpios={gpios} onSet={vi.fn()} />);
+    const view = render(<GpioCard gpios={gpios} physicalLayout={layoutForTestGpios(gpios)} onSet={vi.fn()} />);
 
     // Then: every supplied pin is present and the card has no filter input that
     // could alter membership
@@ -228,6 +255,7 @@ describe("hardware control cards", () => {
     view.rerender(
       <GpioCard
         gpios={gpios.map((g) => ({ ...g, direction: g.direction === "input" ? "output" : "input", value: g.value > 0 ? 0 : 1 }))}
+        physicalLayout={layoutForTestGpios(gpios)}
         onSet={vi.fn()}
       />,
     );

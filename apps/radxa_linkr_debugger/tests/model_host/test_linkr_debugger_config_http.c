@@ -76,12 +76,8 @@ static uint8_t default_value(const struct linkr_debugger_config_item_desc *item)
 	switch (item->item_id) {
 	case LINKR_DEBUGGER_CONFIG_SWITCH_SD_ID:
 		return LINKR_DEBUGGER_CONFIG_SD_TARGET;
-	case LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID:
-		return LINKR_DEBUGGER_CONFIG_USB_TARGET;
 	case LINKR_DEBUGGER_CONFIG_SWITCH_TF_WP_ID:
 		return LINKR_DEBUGGER_CONFIG_TF_WP_WRITABLE;
-	case LINKR_DEBUGGER_CONFIG_SWITCH_VIN_ID:
-		return LINKR_DEBUGGER_CONFIG_VIN_3V3;
 	default:
 		assert(false);
 		return 0U;
@@ -314,6 +310,7 @@ static void call_final(enum http_method method,
 	set_response_sentinel(response);
 	call_config(&client, HTTP_SERVER_REQUEST_DATA_FINAL, body,
 		    body == NULL ? 0U : strlen(body), route, response);
+	call_config(&client, HTTP_SERVER_TRANSACTION_COMPLETE, NULL, 0U, route, response);
 }
 
 static void test_get_all_status_reasons(void)
@@ -366,9 +363,9 @@ static void test_put_save_and_confirmation(void)
 	const char *safe_body =
 		"{\"items\":[\"power/12v_out\"],\"confirm\":false}";
 	const char *danger_body =
-		"{\"items\":[\"switch/usb\"],\"confirm\":false}";
+		"{\"items\":[\"gpio/GP5\"],\"confirm\":false}";
 	const char *confirmed_body =
-		"{\"items\":[\"switch/usb\"],\"confirm\":true}";
+		"{\"items\":[\"gpio/GP5\"],\"confirm\":true}";
 
 	reset_fixture();
 	call_final(HTTP_PUT, &config_route, safe_body, &response);
@@ -383,7 +380,7 @@ static void test_put_save_and_confirmation(void)
 	fake.save_result = LINKR_DEBUGGER_CONFIG_SERVICE_CONFIRMATION_REQUIRED;
 	fake.save_report.confirmation_count = 1U;
 	fake.save_report.confirmation_items[0] = linkr_debugger_config_find_item(
-		LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH, LINKR_DEBUGGER_CONFIG_SWITCH_USB_ID);
+		LINKR_DEBUGGER_CONFIG_DOMAIN_GPIO, 5U);
 	call_final(HTTP_PUT, &config_route, danger_body, &response);
 	assert_terminal_response(&response, HTTP_409_CONFLICT,
 				 "\"code\":\"confirmation_required\"");
@@ -391,7 +388,7 @@ static void test_put_save_and_confirmation(void)
 		char text[LINKR_DEBUGGER_CONFIG_HTTP_RESPONSE_CAP + 1U];
 
 		response_text(&response, text);
-		assert(strstr(text, "\"dangerous_items\":[\"switch/usb\"]") != NULL);
+		assert(strstr(text, "\"dangerous_items\":[\"gpio/GP5\"]") != NULL);
 	}
 	assert(fake.save_calls == 1U);
 	assert(!fake.last_save_confirmed);
@@ -470,9 +467,11 @@ static void test_put_error_mapping(void)
 		if (cases[i].result == LINKR_DEBUGGER_CONFIG_SERVICE_APPLY_FAILED) {
 			fake.save_report.applied_count = 1U;
 			fake.save_report.applied_items[0] = &linkr_debugger_config_items[0];
-			fake.save_report.failed_item = &linkr_debugger_config_items[4];
+			fake.save_report.failed_item = linkr_debugger_config_find_item(
+				LINKR_DEBUGGER_CONFIG_DOMAIN_SWITCH,
+				LINKR_DEBUGGER_CONFIG_SWITCH_SD_ID);
 			fake.save_report.pending_count = 1U;
-			fake.save_report.pending_items[0] = &linkr_debugger_config_items[4];
+			fake.save_report.pending_items[0] = fake.save_report.failed_item;
 		}
 		assert(snprintf(code, sizeof(code), "\"code\":\"%s\"", cases[i].code) > 0);
 		call_final(HTTP_PUT, &config_route, body, &response);
@@ -632,7 +631,7 @@ static void test_fragment_boundaries(void)
 	call_config(&client, HTTP_SERVER_REQUEST_DATA_MORE, body + 512U, 512U,
 		    &config_route, &response);
 	assert_response_sentinel(&response);
-	call_config(&client, HTTP_SERVER_REQUEST_DATA_FINAL, "x", 1U,
+	call_config(&client, HTTP_SERVER_REQUEST_DATA_MORE, "x", 1U,
 		    &config_route, &response);
 	assert_terminal_response(&response, HTTP_413_PAYLOAD_TOO_LARGE,
 				 "\"code\":\"body_too_large\"");
@@ -641,7 +640,19 @@ static void test_fragment_boundaries(void)
 	set_response_sentinel(&response);
 	call_config(&client, HTTP_SERVER_REQUEST_DATA_FINAL, valid, valid_len,
 		    &config_route, &response);
+	assert_response_sentinel(&response);
+	assert(fake.save_calls == 0U);
+	call_config(&client, HTTP_SERVER_TRANSACTION_COMPLETE, NULL, 0U,
+		    &config_route, &response);
+	call_config(&client, HTTP_SERVER_REQUEST_DATA_FINAL, valid, valid_len,
+		    &config_route, &response);
 	assert_terminal_response(&response, HTTP_200_OK, "\"action\":\"save\"");
+	assert(fake.save_calls == 1U);
+	set_response_sentinel(&response);
+	call_config(&client, HTTP_SERVER_REQUEST_DATA_FINAL, valid, valid_len,
+		    &config_route, &response);
+	assert_response_sentinel(&response);
+	assert(fake.save_calls == 1U);
 
 	reset_fixture();
 	init_client(&client, HTTP_PUT);
@@ -752,6 +763,13 @@ static void test_four_slots_and_fifth_client(void)
 		assert_terminal_response(&responses[i], HTTP_200_OK,
 					 "\"action\":\"save\"");
 	}
+	assert(fake.save_calls == LINKR_DEBUGGER_HTTP_BODY_SLOTS);
+	/* A body slot is now free, but the rejected client's transaction is not. */
+	set_response_sentinel(&responses[LINKR_DEBUGGER_HTTP_BODY_SLOTS]);
+	call_config(&clients[LINKR_DEBUGGER_HTTP_BODY_SLOTS], HTTP_SERVER_REQUEST_DATA_FINAL,
+		"{\"items\":[]}", strlen("{\"items\":[]}"), &config_route,
+		&responses[LINKR_DEBUGGER_HTTP_BODY_SLOTS]);
+	assert_response_sentinel(&responses[LINKR_DEBUGGER_HTTP_BODY_SLOTS]);
 	assert(fake.save_calls == LINKR_DEBUGGER_HTTP_BODY_SLOTS);
 }
 

@@ -11,7 +11,8 @@ type SensorValue = {
   readonly val2: number;
 };
 
-export const MEASUREMENT_HISTORY_LIMIT = 90;
+export const MEASUREMENT_PREVIEW_SAMPLES = 90;
+export const MEASUREMENT_HISTORY_LIMIT = 600;
 
 function isRecord(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null;
@@ -26,6 +27,10 @@ function parseSensorValue(value: unknown): SensorValue | undefined {
     return undefined;
   }
   return { val1: value.val1, val2: value.val2 };
+}
+
+function channelMetadata(record: RecordValue) {
+  return typeof record.note === "string" ? { note: record.note } : {};
 }
 
 function httpDiagnostics(record: RecordValue, sensorChannel: "current" | "voltage") {
@@ -54,21 +59,27 @@ function parseHttpReading(value: unknown): AdcReading | null {
       unit: "uA",
       name: value.name,
       signal: value.signal,
+      ...channelMetadata(value),
       value: value.current_ua,
       power_enabled: value.power_enabled,
+      ...(typeof value.voltage_valid === "boolean" ? { voltage_valid: value.voltage_valid } : {}),
+      ...(isSafeInteger(value.voltage_uv) ? { voltage_uv: value.voltage_uv } : {}),
       ...httpDiagnostics(value, "current"),
     };
   }
 
   const sensorValue = parseSensorValue(value.sensor_value);
   if (value.sensor_channel === "voltage" && value.unit === "V" && sensorValue) {
+    if ((value.name === "adc0" && value.role !== "pd_input") || (value.role !== undefined && value.role !== "pd_input" && value.role !== "native")) return null;
     const voltageUv = (sensorValue.val1 * 1_000_000) + sensorValue.val2;
     if (!Number.isSafeInteger(voltageUv)) return null;
     return {
       kind: "voltage",
       unit: "uV",
+      role: value.role ?? "native",
       name: value.name,
       signal: value.signal,
+      ...channelMetadata(value),
       value: voltageUv,
       ...httpDiagnostics(value, "voltage"),
     };
@@ -97,17 +108,23 @@ function parseCompactReading(value: unknown): AdcReading | null {
       unit: "uA",
       name: value.name,
       signal: value.signal,
+      ...channelMetadata(value),
       value: value.value,
       power_enabled: value.power_enabled,
+      ...(typeof value.voltage_valid === "boolean" ? { voltage_valid: value.voltage_valid } : {}),
+      ...(isSafeInteger(value.voltage_uv) ? { voltage_uv: value.voltage_uv } : {}),
     };
   }
 
   if (value.kind === "voltage" && value.unit === "uV") {
+    if ((value.name === "adc0" && value.role !== "pd_input") || (value.role !== undefined && value.role !== "pd_input" && value.role !== "native")) return null;
     return {
       kind: "voltage",
       unit: "uV",
+      role: value.role ?? "native",
       name: value.name,
       signal: value.signal,
+      ...channelMetadata(value),
       value: value.value,
     };
   }
@@ -133,6 +150,8 @@ function parseCaptureCurrentReading(value: unknown): CaptureCurrentReading | nul
     value: value.current_ua,
     power_enabled: value.power_enabled,
     current_ua: value.current_ua,
+    ...(typeof value.voltage_valid === "boolean" ? { voltage_valid: value.voltage_valid } : {}),
+    ...(isSafeInteger(value.voltage_uv) ? { voltage_uv: value.voltage_uv } : {}),
     raw: null,
     mv: 0,
     sensor_channel: "current",
@@ -176,4 +195,20 @@ export function isCurrentAdcReading(reading: AdcReading): reading is CurrentAdcR
 
 export function isVoltageAdcReading(reading: AdcReading): reading is VoltageAdcReading {
   return reading.kind === "voltage";
+}
+
+export interface PdInputMeasurement {
+  readonly reading: VoltageAdcReading;
+  readonly receivedAtMs: number;
+}
+
+/** Feed only newly received HTTP/WS readings, not a merged cached board snapshot. */
+export function updatePdInputMeasurement(previous: PdInputMeasurement | null, readings: readonly AdcReading[], receivedAtMs: number): PdInputMeasurement | null {
+  const reading = readings.find((item): item is VoltageAdcReading => item.kind === "voltage" && item.role === "pd_input" && Number.isSafeInteger(item.value));
+  return reading && Number.isFinite(receivedAtMs) ? { reading, receivedAtMs } : previous;
+}
+export function freshPdInputMeasurement(measurement: PdInputMeasurement | null, nowMs: number, maxAgeMs: number): VoltageAdcReading | null {
+  if (!measurement || !Number.isFinite(nowMs) || !Number.isFinite(maxAgeMs) || maxAgeMs < 0) return null;
+  const age = nowMs - measurement.receivedAtMs;
+  return age >= 0 && age <= maxAgeMs ? measurement.reading : null;
 }

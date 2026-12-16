@@ -8,13 +8,17 @@ import type {
   MemoryPressureSnapshot,
   PowerOutput,
   SafeGpio,
+  GpioLayoutGroupMetadata,
   WatchdogStatus,
+  PdStatus,
 } from "./types.ts";
+import { EMPTY_PD_STATUS, parsePdStatus } from "./pd.ts";
 
 export const EMPTY_BOARD_SNAPSHOT: BoardSnapshot = {
   powerOutputs: [],
   switches: {},
   gpios: [],
+  gpioLayoutGroups: [],
   watchdog: {
     supported: false,
     automatic: false,
@@ -31,10 +35,29 @@ export const EMPTY_BOARD_SNAPSHOT: BoardSnapshot = {
     cpu: { available: false },
   },
   adc: [],
+  pd: EMPTY_PD_STATUS,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function parseGpioLayoutGroups(raw: unknown): GpioLayoutGroupMetadata[] {
+  if (!Array.isArray(raw)) return [];
+  const groups: GpioLayoutGroupMetadata[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry) || typeof entry.name !== "string") continue;
+    const name = entry.name.trim().toUpperCase();
+    if (!name || seen.has(name) || typeof entry.order !== "number" || !Number.isSafeInteger(entry.order) || entry.order < 0) continue;
+    seen.add(name);
+    groups.push({
+      name,
+      edge: typeof entry.edge === "string" ? entry.edge.trim() : "",
+      order: entry.order,
+    });
+  }
+  return groups;
 }
 
 function mergeAvailability<T extends Availability>(
@@ -128,7 +151,7 @@ function parseWatchdog(
   };
 }
 
-export function mapBoardStatus(status: unknown, adc: readonly AdcReading[]): BoardSnapshot {
+export function mapBoardStatus(status: unknown, adc: readonly AdcReading[], pd: PdStatus = EMPTY_PD_STATUS): BoardSnapshot {
   const record = isRecord(status) ? status : {};
   const rawOutputs = Array.isArray(record.power_outputs)
     ? record.power_outputs.filter(isRecord)
@@ -168,9 +191,11 @@ export function mapBoardStatus(status: unknown, adc: readonly AdcReading[]): Boa
     powerOutputs,
     switches,
     gpios,
+    gpioLayoutGroups: parseGpioLayoutGroups(record.gpio_layout_groups),
     watchdog: parseWatchdog(record.watchdog, EMPTY_BOARD_SNAPSHOT.watchdog),
     monitoring: parseMonitoring(record.board_monitoring, EMPTY_BOARD_SNAPSHOT.monitoring),
     adc,
+    pd: parsePdStatus(record.pd, pd),
     ...(config ? { config } : {}),
   };
 }
@@ -216,8 +241,12 @@ export function mergeBoardWsSnapshot(prev: BoardSnapshot, msg: unknown): BoardSn
     powerOutputs,
     switches: parseSwitches(record.switches, prev.switches),
     gpios,
+    gpioLayoutGroups: record.gpio_layout_groups === undefined
+      ? prev.gpioLayoutGroups
+      : parseGpioLayoutGroups(record.gpio_layout_groups),
     watchdog: parseWatchdog(record.watchdog, prev.watchdog),
     monitoring: parseMonitoring(record.board_monitoring, prev.monitoring),
+    pd: parsePdStatus(record.pd, prev.pd),
     ...(config ? { config } : {}),
   };
 }

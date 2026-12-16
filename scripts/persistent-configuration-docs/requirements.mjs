@@ -1,5 +1,6 @@
-import { negated, normalizeShell, shellBlocks } from "./markdown.mjs";
+import { negated, normalizeShell, sectionFor, shellBlocks } from "./markdown.mjs";
 import { STALE_HIL_STATUS } from "./contracts.mjs";
+import { CATALOG_FACT, ITEM_COUNT, MAX_ENCODED_BYTES, NVS_FACT, SIZE_FACT } from "./snapshot-contract.mjs";
 
 function requireFacts(content, facts, code, surface, failures) {
   for (const [name, expression] of facts) {
@@ -23,6 +24,11 @@ export function checkHilCompletionFacts(content, surface, failures) {
 }
 
 export function checkCanonicalFacts(content, surface, failures) {
+  requireFacts(sectionFor(content, "## Storage Model")?.content ?? "", [
+    ["snapshot size bound", new RegExp(SIZE_FACT.replaceAll(" ", "\\s+"), "i")],
+    ["exact catalog composition", new RegExp(CATALOG_FACT.replaceAll(" ", "\\s+"), "i")],
+    ["NVS sector count", new RegExp(`${NVS_FACT}\\b`)],
+  ], "source-contract", surface, failures);
   requireFacts(content, [
     ["save owner order", /acquires the\n?capture owner and then the flash owner once before persisting and replaying/i],
     ["save-clear ownership", /successful save[\s\S]{0,140}complete control snapshot[\s\S]{0,180}clear[\s\S]{0,140}complete store deletion/i],
@@ -35,8 +41,9 @@ export function checkCanonicalFacts(content, surface, failures) {
     ["storage failures remain errors", /storage read and write failures remain errors/i],
     ["empty encoded snapshot", /encoded snapshot `entry_count=0` is rejected as `empty_selection`/i],
     ["saved GPIO output stage", /10\. Saved GPIO outputs \(GPIOs in output mode\)/i],
+    ["OTG replay stage", /5\. `power 5v_usb_hub`[\s\S]{0,100}6\. `power 5v_otg`[\s\S]{0,100}7\. `power 12v_out`/i],
     ["save persists and applies", /Save captures live values, persists the v1 snapshot, and then replays/i],
-    ["boot full restore", /replays every saved entry, including dangerous values, on every normal boot/i],
+    ["boot full restore", /replays every saved entry, including dangerous values, on every normal\s+boot/i],
     ["v1 only version", /version byte other than 1[\s\S]{0,140}never replayed, migrated, or auto-cleared/i],
     ["byte7 zero", /byte 7 zero/i],
     ["first failure stop", /stops at the first hardware failure/i],
@@ -64,7 +71,10 @@ export function checkCanonicalFacts(content, surface, failures) {
     /apps\/radxa_linkr_debugger\/web\//i,
     /clear path is the only path/i,
     /service refuses to overwrite/i,
+    /9\. Saved GPIO outputs/i,
     /10\. Safe GPIO outputs/i,
+    /nine-stage (?:replay )?order/i,
+    /eight-stage replay order/i,
     /Current is (?:overlaid|computed|derived) from (?:status|WebSocket|WS) values/i,
     /(?:auto|automatically)[\s-]+(?:saves?|writes? flash|persists?|refreshes?)\s+(?:the\s+|every\s+|current\s+)?(?:current\s+value|snapshot|flash)/i,
     /Auto-?save every/i,
@@ -117,16 +127,18 @@ export function checkSkillFacts(content, surface, failures) {
 
 const HIL_FACTS = Object.freeze([
   ["explicit CDC serial", /--serial <identified-cdc-device>/],
-  ["future all runner", /config-persistence-hil\.sh --execute --url http:\/\/172\.29\.203\.1/],
+  ["future all runner", /config-persistence-hil\.sh --execute --url "\$BOARD_URL"/],
+  ["current catalog bound", new RegExp(`当前\\s*x1\\.2\\s*目录必须恰好\\s*${ITEM_COUNT}\\s*项、v1\\s*最大\\s*${MAX_ENCODED_BYTES}\\s*字节`)],
+  ["OTG catalog item", /power\/5v_otg/],
   ["dangerous save confirmation flag", /--confirm-dangerous-save/],
   ["combined UF2", /radxa-linkr-debugger-rp2350\.uf2/],
   ["OTA image", /radxa-linkr-debugger-rp2350-ota\.bin/],
-  ["no CH347 prerequisite", /CH347 target UART 不是持久化\s+配置的前置条件/],
+  ["no target-UART prerequisite", /(?:CH347|J4) target UART 不是持久化\s*配置\s*的前置条件/],
   ["safe SD restore", /switch\/sd=usb-reader/],
   ["safe TF-WP restore", /switch\/tf_wp=protected/],
   ["final SD target", /switch\/sd=target/],
   ["final TF-WP writable", /switch\/tf_wp=writable/],
-  ["dangerous USB non-default", /(?:exact `switch\/usb` `pc`|非启动默认值 `switch\/usb=pc`)/],
+  ["dangerous power non-default", /(?:非启动默认值 `power\/5v_out=on`|`gpio\/GP5` output HIGH)/],
   ["dangerous save 409", /未确认 save 返回 HTTP 409/],
   ["save response fields", /`saved_items`、`confirmation_items`、`applied_items`、`snapshot` 和\n?数值 `pending`/],
   ["dangerous auto restore flow", /(?:dangerous-auto-restore|dangerous\s+auto\s+restore)/i],
@@ -142,7 +154,6 @@ const HIL_FACTS = Object.freeze([
   ["active capture and OTA save clear", /(?:active capture and active OTA each make save and clear return busy with `activity=capture` or `activity=ota`|capture 或 OTA 分别活跃时，save 与 clear 都必须返回 busy，`activity` 分别为 `capture` 与 `ota`)/i],
   ["paced OTA upload", /--limit-rate 64K/],
   ["enumerated cleanup", /(?:enumerate controllable power outputs to off and output GPIOs to input, then GET-validate both|枚举所有可控 power output 并逐个关闭[\s\S]{0,100}direction 为\s*output 的 GPIO[\s\S]{0,100}再次 GET 读取并验证两类状态)/i],
-  ["final VIN", /switch\/vin=3\.3v/],
   ["final GPIO", /GPIO 都为 input/],
   ["final power", /power output 都为\n?off/],
   ["local HIL dry-run", /config-persistence-hil\.sh --dry-run safe-reboot/],

@@ -155,7 +155,8 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-musl'
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static
+          sudo apt-get install -y --no-install-recommends qemu-user
+          command -v qemu-aarch64
 
       - name: Build Rust release binary
         shell: bash
@@ -181,8 +182,8 @@ jobs:
           expected_version="${{ needs.resolve.outputs.normalized_tag }}"
           expected_version="${expected_version#v}"
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            qemu-aarch64-static "${{ matrix.binary_path }}" --help
-            version_output="$(qemu-aarch64-static "${{ matrix.binary_path }}" --version)"
+            qemu-aarch64 "${{ matrix.binary_path }}" --help
+            version_output="$(qemu-aarch64 "${{ matrix.binary_path }}" --version)"
           else
             "${{ matrix.binary_path }}" --help
             version_output="$("${{ matrix.binary_path }}" --version)"
@@ -387,6 +388,12 @@ jobs:
       - name: Install MCUboot image tool dependencies
         run: python3 -m pip install -r bootloader/mcuboot/scripts/requirements.txt
 
+      - name: Install embedded Web compression tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zopfli
+          command -v zopfli
+
       - name: Run unit tests
         working-directory: app
         run: ./apps/radxa_linkr_debugger/tests/run_unit_tests.sh
@@ -394,7 +401,7 @@ jobs:
       - name: Build RP2350 firmware
         run: |
           mkdir -p release-assets
-          west build -p always -b rpi_pico2/rp2350a/m33/mcuboot --sysbuild app/apps/radxa_linkr_debugger -d build/radxa_linkr_debugger
+          west build -p always -b rpi_pico2/rp2350a/m33_0/mcuboot --sysbuild app/apps/radxa_linkr_debugger -d build/radxa_linkr_debugger
           cp build/radxa_linkr_debugger/radxa-linkr-debugger-rp2350.uf2 release-assets/radxa-linkr-debugger-rp2350.uf2
           cp build/radxa_linkr_debugger/radxa_linkr_debugger/zephyr/zephyr.signed.bin release-assets/radxa-linkr-debugger-rp2350-ota.bin
           cp build/radxa_linkr_debugger/radxa_linkr_debugger/zephyr/zephyr.elf release-assets/radxa-linkr-debugger-rp2350.elf

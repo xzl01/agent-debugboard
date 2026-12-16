@@ -2,8 +2,10 @@
 """Offline unit tests for logic_analyzer_hil_perf.py."""
 
 import argparse
+import copy
 import errno
 import importlib.util
+import json
 import pathlib
 import sys
 import types
@@ -21,7 +23,17 @@ runner = importlib.util.module_from_spec(RUNNER_SPEC)
 sys.modules[RUNNER_SPEC.name] = runner
 RUNNER_SPEC.loader.exec_module(runner)
 
+DECODER_PATH = RUNNER_PATH.with_name("sigrok_data_decoder.py")
+DECODER_SPEC = importlib.util.spec_from_file_location("sigrok_data_decoder", DECODER_PATH)
+if DECODER_SPEC is None or DECODER_SPEC.loader is None:
+    raise RuntimeError(f"failed to load {DECODER_PATH}")
+ws_decoder = importlib.util.module_from_spec(DECODER_SPEC)
+DECODER_SPEC.loader.exec_module(ws_decoder)
+
 FakeWebSocketTimeoutException = type("WebSocketTimeoutException", (Exception,), {})
+ADC0_PAD_RAW = 2000
+ADC0_PAD_MV = 2608
+ADC0_SOURCE_UV = 20_000_002
 
 
 class FakeSocket:
@@ -105,6 +117,347 @@ class FakeJsonWsConnection:
 
     def close(self) -> None:
         self.closed = True
+
+
+def adc_http_readings() -> list[dict[str, object]]:
+    return [
+        {
+            "name": "5v_out",
+            "signal": "INA226_5V",
+            "power_enabled": True,
+            "raw": None,
+            "mv": 5010,
+            "voltage_valid": True,
+            "voltage_uv": 5010000,
+            "sensor_channel": "current",
+            "unit": "A",
+            "sensor_value": {"val1": 0, "val2": 540000},
+            "current_ua": 540000,
+        },
+        {
+            "name": "12v_out",
+            "signal": "INA226_12V",
+            "power_enabled": False,
+            "raw": None,
+            "mv": 12020,
+            "voltage_valid": True,
+            "voltage_uv": 12020000,
+            "sensor_channel": "current",
+            "unit": "A",
+            "sensor_value": {"val1": 0, "val2": 120000},
+            "current_ua": 120000,
+        },
+        {
+            "name": "20v_out",
+            "signal": "INA226_20V",
+            "power_enabled": True,
+            "raw": None,
+            "mv": 20030,
+            "voltage_valid": True,
+            "voltage_uv": 20030000,
+            "sensor_channel": "current",
+            "unit": "A",
+            "sensor_value": {"val1": 0, "val2": 20000},
+            "current_ua": 20000,
+        },
+        {
+            "name": "vdd_5v",
+            "signal": "INA226_VDD_5V",
+            "power_enabled": True,
+            "raw": None,
+            "mv": 5000,
+            "voltage_valid": True,
+            "voltage_uv": 5000000,
+            "sensor_channel": "current",
+            "unit": "A",
+            "sensor_value": {"val1": 0, "val2": 150000},
+            "current_ua": 150000,
+        },
+        {
+            "name": "adc0",
+            "signal": "GPIO26_ADC0",
+            "note": "PD input divider; source voltage",
+            "role": "pd_input",
+            "raw": ADC0_PAD_RAW,
+            "mv": ADC0_PAD_MV,
+            "sensor_channel": "voltage",
+            "unit": "V",
+            "sensor_value": {"val1": 20, "val2": 2},
+        },
+        {
+            "name": "adc1",
+            "signal": "GPIO27_ADC1",
+            "role": "native",
+            "raw": 1700,
+            "mv": 1100,
+            "sensor_channel": "voltage",
+            "unit": "V",
+            "sensor_value": {"val1": 1, "val2": 100000},
+        },
+        {
+            "name": "adc2",
+            "signal": "GPIO28_ADC2",
+            "role": "native",
+            "raw": 3000,
+            "mv": 2200,
+            "sensor_channel": "voltage",
+            "unit": "V",
+            "sensor_value": {"val1": 2, "val2": 200000},
+        },
+        {
+            "name": "adc3",
+            "signal": "GPIO29_ADC3",
+            "role": "native",
+            "raw": 1900,
+            "mv": 1234,
+            "sensor_channel": "voltage",
+            "unit": "V",
+            "sensor_value": {"val1": 1, "val2": 234000},
+        },
+    ]
+
+
+def adc_ws_single_readings() -> list[dict[str, object]]:
+    return [
+        {
+            "name": "5v_out",
+            "signal": "INA226_5V",
+            "kind": "current",
+            "unit": "uA",
+            "power_enabled": True,
+            "current_ua": 540000,
+            "voltage_valid": True,
+            "voltage_uv": 5010000,
+            "value": 540000,
+        },
+        {
+            "name": "12v_out",
+            "signal": "INA226_12V",
+            "kind": "current",
+            "unit": "uA",
+            "power_enabled": False,
+            "current_ua": 120000,
+            "voltage_valid": True,
+            "voltage_uv": 12020000,
+            "value": 120000,
+        },
+        {
+            "name": "20v_out",
+            "signal": "INA226_20V",
+            "kind": "current",
+            "unit": "uA",
+            "power_enabled": True,
+            "current_ua": 20000,
+            "voltage_valid": True,
+            "voltage_uv": 20030000,
+            "value": 20000,
+        },
+        {
+            "name": "vdd_5v",
+            "signal": "INA226_VDD_5V",
+            "kind": "current",
+            "unit": "uA",
+            "power_enabled": True,
+            "current_ua": 150000,
+            "voltage_valid": True,
+            "voltage_uv": 5000000,
+            "value": 150000,
+        },
+        {
+            "name": "adc0",
+            "signal": "GPIO26_ADC0",
+            "kind": "voltage",
+            "unit": "uV",
+            "role": "pd_input",
+            "note": "source voltage",
+            "value": ADC0_SOURCE_UV,
+        },
+        {"name": "adc1", "signal": "GPIO27_ADC1", "kind": "voltage", "unit": "uV", "role": "native", "value": 1100000},
+        {"name": "adc2", "signal": "GPIO28_ADC2", "kind": "voltage", "unit": "uV", "role": "native", "value": 2200000},
+        {"name": "adc3", "signal": "GPIO29_ADC3", "kind": "voltage", "unit": "uV", "role": "native", "value": 1234000},
+    ]
+
+
+def adc_ws_single_message(
+    sequence: int = 1,
+    *,
+    uptime_us: int | None = None,
+    device_t_mono_us: int | None = None,
+) -> str:
+    if uptime_us is None:
+        uptime_us = sequence
+    if device_t_mono_us is None:
+        device_t_mono_us = uptime_us
+    return json.dumps(
+        {
+            "type": "telemetry",
+            "topic": "adc",
+            "schema": "radxa-linkr-debugger.v1",
+            "sequence": sequence,
+            "uptime_us": uptime_us,
+            "sample_sequence": sequence,
+            "device_t_mono_us": device_t_mono_us,
+            "readings": adc_ws_single_readings(),
+        },
+        separators=(",", ":"),
+    )
+
+
+def adc_ws_batch_channels() -> list[dict[str, object]]:
+    return [
+        {"name": "5v_out", "signal": "INA226_5V", "kind": "current", "unit": "uA"},
+        {"name": "12v_out", "signal": "INA226_12V", "kind": "current", "unit": "uA"},
+        {"name": "20v_out", "signal": "INA226_20V", "kind": "current", "unit": "uA"},
+        {"name": "vdd_5v", "signal": "INA226_VDD_5V", "kind": "current", "unit": "uA"},
+        {
+            "name": "adc0",
+            "signal": "GPIO26_ADC0",
+            "kind": "voltage",
+            "unit": "uV",
+            "role": "pd_input",
+            "note": "source voltage",
+        },
+        {"name": "adc1", "signal": "GPIO27_ADC1", "kind": "voltage", "unit": "uV", "role": "native"},
+        {"name": "adc2", "signal": "GPIO28_ADC2", "kind": "voltage", "unit": "uV", "role": "native"},
+        {"name": "adc3", "signal": "GPIO29_ADC3", "kind": "voltage", "unit": "uV", "role": "native"},
+    ]
+
+
+def adc_ws_batch_sample(
+    sequence: int = 1,
+    *,
+    uptime_us: int = 1000,
+    power_enabled_mask: object = 15,
+    voltage_valid_mask: object = 15,
+) -> dict[str, object]:
+    return {
+        "sequence": sequence,
+        "uptime_us": uptime_us,
+        "power_enabled_mask": power_enabled_mask,
+        "voltage_valid_mask": voltage_valid_mask,
+        "values": [540000, 120000, 20000, 150000, ADC0_SOURCE_UV, 1100000, 2200000, 1234000],
+        "voltages_uv": [5010000, 12020000, 20030000, 5000000],
+    }
+
+
+def adc_ws_batch_message(samples: list[dict[str, object]] | None = None) -> dict[str, object]:
+    return {
+        "type": "telemetry-batch",
+        "topic": "adc",
+        "schema": "radxa-linkr-debugger.v1",
+        "dropped_samples": 0,
+        "channels": adc_ws_batch_channels(),
+        "samples": samples if samples is not None else [adc_ws_batch_sample()],
+    }
+
+
+class SigrokDataDecoderTests(unittest.TestCase):
+    @staticmethod
+    def decode(module, sample_count: int, channel_mask: int, compression: int, payload: bytes) -> bytes:
+        meta = runner.SigrokDataMeta(0xFFFFFC, sample_count, compression, channel_mask)
+        if module is runner:
+            return runner.decode_sigrok_data_payload(meta, payload)
+        return ws_decoder.decode_data_payload(asdict(meta), payload)
+
+    def test_dense_bits_golden_vectors(self) -> None:
+        vectors = [
+            (0x024B, 9, "2088418a391f", bytes([0, 1, 2, 3, 4, 5, 6, 7, 31])),
+            (0x07FF, 7, "0008c0ff015815554913", bytes.fromhex("00000100ff0700045501aa02d204")),
+            (0x0441, 9, "c8d59900", bytes([0, 1, 7, 2, 5, 3, 6, 4, 0])),
+        ]
+        for module in (runner, ws_decoder):
+            for mask, count, body_hex, expected in vectors:
+                with self.subTest(decoder=module.__name__, mask=mask):
+                    self.assertEqual(self.decode(module, count, mask, 7, bytes.fromhex(body_hex)), expected)
+
+    def test_dense_bits_all_widths_and_odd_counts(self) -> None:
+        for width in range(1, 12):
+            for count in (1, 7, 9, 17):
+                mask = (1 << width) - 1
+                samples = [(index * 37 + index // 2) & mask for index in range(count)]
+                samples[-1] = mask
+                bitstream = sum(sample << (index * width) for index, sample in enumerate(samples))
+                payload = bitstream.to_bytes((count * width + 7) // 8, "little")
+                expected = b"".join(sample.to_bytes((width + 7) // 8, "little") for sample in samples)
+                for module in (runner, ws_decoder):
+                    with self.subTest(decoder=module.__name__, width=width, count=count):
+                        self.assertEqual(self.decode(module, count, mask, 7, payload), expected)
+
+    def test_dense_bits_rejects_invalid_inputs_before_output_allocation(self) -> None:
+        body = bytes.fromhex("2088418a391f")
+        cases = [
+            (9, 0x024B, body[:-1], "length"),
+            (9, 0x024B, body + b"\x00", "length"),
+            (9, 0x024B, body[:-1] + b"\x3f", "padding"),
+            (1, 1, b"", "length"),
+            (1, 0, b"\x00", "channel_mask"),
+            (1, 0x0800, b"\x00", "channel_mask"),
+            (9, 0x824B, body, "channel_mask"),
+            (1, 0x10000, b"\x00", "channel_mask"),
+            (1, -1, b"\x00", "channel_mask"),
+            (0, 1, b"", "sample_count"),
+            (-1, 1, b"", "sample_count"),
+            (65536, 1, b"\x00" * 8192, "sample_count"),
+            (32769, 1, b"\x00" * 4097, "4096"),
+        ]
+        for module in (runner, ws_decoder):
+            for count, mask, payload, error in cases:
+                with self.subTest(decoder=module.__name__, count=count, mask=mask, error=error):
+                    with mock.patch.object(module, "bytearray", side_effect=AssertionError("allocated before validation"), create=True):
+                        with self.assertRaisesRegex(ValueError, error):
+                            self.decode(module, count, mask, 7, payload)
+
+    def test_dense_bits_accepts_maximum_payload(self) -> None:
+        for module in (runner, ws_decoder):
+            with self.subTest(decoder=module.__name__):
+                self.assertEqual(self.decode(module, 32768, 1, 7, b"\x55" * 4096), b"\x01\x00" * 16384)
+
+    def test_existing_codecs_keep_sample_bytes_and_rejection_policy(self) -> None:
+        vectors = [
+            (0, 3, 0x0441, b"\x00\x07\x02", b"\x00\x07\x02"),
+            (1, 3, 0x0441, b"\x00\x07\x02", b"\x00\x07\x02"),
+            (3, 3, 0x07FF, b"\x01\x00\x02\x00\xff\x07\x01\x00", b"\x01\x00\x01\x00\xff\x07"),
+            (4, 9, 0x0400, b"\x4d\x01", bytes([1, 0, 1, 1, 0, 0, 1, 0, 1])),
+            (5, 16, 0x0400, b"\x55\x02\x00", b"\x01\x00" * 8),
+            (6, 9, 0x07FF, b"\x00\x00\xff\x07\xaa\x01", b"\x00\x00\xff\x07" * 4 + b"\xff\x07"),
+        ]
+        malformed = [
+            (1, 1, 1, b"\x00\x00"),
+            (3, 1, 1, b"\x00\x00\x00"),
+            (3, 1, 1, b"\x00\x02\x00"),
+            (4, 9, 1, b"\x00\x80"),
+            (4, 8, 3, b"\x00"),
+            (5, 9, 1, b"\x80\x02\x00"),
+            (6, 9, 1, b"\x00\x01\xaa\x80"),
+            (6, 8, 1, b"\x00\x00\x00"),
+            (2, 1, 1, b"\x00\x01\x00"),
+            (8, 1, 1, b"\x00"),
+        ]
+        for module in (runner, ws_decoder):
+            for codec, count, mask, payload, expected in vectors:
+                with self.subTest(decoder=module.__name__, codec=codec):
+                    self.assertEqual(self.decode(module, count, mask, codec, payload), expected)
+            for codec, count, mask, payload in malformed:
+                with self.subTest(decoder=module.__name__, invalid_codec=codec, payload=payload):
+                    with self.assertRaises(ValueError):
+                        self.decode(module, count, mask, codec, payload)
+
+    def test_dense_bits_stats_use_sample_counts_and_indices(self) -> None:
+        stats = runner.StreamStats()
+        body = bytes.fromhex("2088418a391f")
+        for first_index in (0xFFFFFC, 5):
+            frame_payload = first_index.to_bytes(3, "little") + bytes.fromhex("0900074b02") + body
+            meta = runner.parse_data_meta(frame_payload)
+            runner.observe_sigrok_data_payload(stats, meta, frame_payload, expected_channel_mask=0x024B, sample_bytes=1)
+        self.assertEqual(stats.data_decode_error_frames, 0)
+        self.assertEqual(stats.channel_mask_mismatch_frames, 0)
+        self.assertEqual(stats.compression_frame_counts, {"7": 2})
+        self.assertEqual(stats.received_sample_count, 18)
+        self.assertEqual(stats.activity_analyzed_samples, 18)
+        self.assertEqual(stats.payload_bytes, 12)
+        self.assertEqual(stats.sample_index_gaps, 0)
+        self.assertEqual(stats.last_sample_index, 13)
+        self.assertEqual(stats.sample_value_or, 31)
 
 
 class LogicAnalyzerHilPerfTests(unittest.TestCase):
@@ -1533,7 +1886,7 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         self.assertEqual(rates["effective_receive_samples_per_s"], 500.0)
         self.assertEqual(rates["effective_receive_bytes_per_s"], 1000.0)
 
-    def test_wide11_mapping_validator_accepts_independent_gp10_gp11_gp18_gp20_pattern(self) -> None:
+    def test_wide11_mapping_validator_accepts_independent_gp10_gp11_gp18_pattern(self) -> None:
         pattern = list(runner.WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES)
         hold = 4
         sample_count = len(pattern) * hold * 3
@@ -1548,9 +1901,15 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         )
 
         self.assertTrue(result["pass"], result)
-        for bit in ("0", "1", "8", "10"):
+        self.assertEqual(set(result["bit_values"]), {"0", "1", "8"})
+        self.assertEqual(set(result["bit_transitions"]), {"0", "1", "8"})
+        for bit in ("0", "1", "8"):
             self.assertEqual(result["bit_values"][bit], [0, 1])
             self.assertGreater(result["bit_transitions"][bit], 0)
+        self.assertEqual(result["unverified_bits"], [2, 3, 4, 5, 6, 7, 9, 10])
+        self.assertFalse(result["read_only_taps"]["read_only_no_contention_verified"])
+        self.assertEqual(result["read_only_taps"]["GP20"]["bit"], 10)
+        self.assertFalse(result["read_only_taps"]["GP20"]["dynamic_scl_mapping_validated"])
 
     def test_wide11_mapping_validator_rejects_malformed_payload(self) -> None:
         with self.assertRaisesRegex(ValueError, "even"):
@@ -1561,16 +1920,13 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
                 check_samples=1,
             )
 
-    def test_wide11_mapping_validator_rejects_gp20_one_sample_skew(self) -> None:
+    def test_wide11_mapping_validator_rejects_pattern_mismatch(self) -> None:
         pattern = list(runner.WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES)
         hold = 4
         sample_count = len(pattern) * hold * 3
-        expected = [runner.wide11_mapping_expected_sample(pattern, hold, index) for index in range(sample_count)]
-        skewed = []
-        for index, sample in enumerate(expected):
-            previous_gp20 = expected[index - 1] & (1 << 10) if index > 0 else sample & (1 << 10)
-            skewed.append((sample & ~(1 << 10)) | previous_gp20)
-        payload = b"".join(sample.to_bytes(2, "little") for sample in skewed)
+        samples = [runner.wide11_mapping_expected_sample(pattern, hold, index) for index in range(sample_count)]
+        samples[5] ^= 0x1
+        payload = b"".join(sample.to_bytes(2, "little") for sample in samples)
 
         result = runner.validate_wide11_mapping_payload(
             payload,
@@ -1583,17 +1939,39 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         self.assertEqual(result["reason"], "WIDE11 mapping payload mismatches expected pattern")
         self.assertGreater(result["mismatch_count"], 0)
 
-    def test_wide11_mapping_validator_rejects_gp20_mapped_to_bit9(self) -> None:
+    def test_wide11_mapping_validator_reports_gp20_as_read_only_observation(self) -> None:
+        pattern = list(runner.WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES)
+        hold = 4
+        sample_count = len(pattern) * hold * 3
+        samples = []
+        for index in range(sample_count):
+            sample = runner.wide11_mapping_expected_sample(pattern, hold, index)
+            gp20 = 1 if (index // hold) % 2 == 0 else 0
+            samples.append((sample & ~(1 << 10)) | (gp20 << 10))
+        payload = b"".join(sample.to_bytes(2, "little") for sample in samples)
+
+        result = runner.validate_wide11_mapping_payload(
+            payload,
+            pattern_nibbles=pattern,
+            hold_samples=hold,
+            check_samples=sample_count,
+        )
+
+        self.assertTrue(result["pass"], result)
+        self.assertNotIn("10", result["bit_values"])
+        gp20_tap = result["read_only_taps"]["GP20"]
+        self.assertEqual(gp20_tap["bit"], 10)
+        self.assertEqual(gp20_tap["values_seen"], [0, 1])
+        self.assertGreater(gp20_tap["transitions"], 0)
+        self.assertEqual(gp20_tap["status"], "not_verified")
+        self.assertFalse(gp20_tap["fixed_level_validated"])
+        self.assertFalse(gp20_tap["dynamic_scl_mapping_validated"])
+
+    def test_wide11_mapping_validator_rejects_pattern_without_independent_required_bits(self) -> None:
         pattern = list(runner.WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES)
         hold = 4
         sample_count = len(pattern) * hold * 2
-        wrong = []
-        for index in range(sample_count):
-            sample = runner.wide11_mapping_expected_sample(pattern, hold, index)
-            gp20 = (sample >> 10) & 1
-            sample = (sample & ~(1 << 10)) | (gp20 << 9)
-            wrong.append(sample)
-        payload = b"".join(sample.to_bytes(2, "little") for sample in wrong)
+        payload = b"".join((0).to_bytes(2, "little") for _ in range(sample_count))
 
         result = runner.validate_wide11_mapping_payload(
             payload,
@@ -1603,12 +1981,10 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         )
 
         self.assertFalse(result["pass"])
-        self.assertIn(result["reason"], [
-            "WIDE11 mapping payload mismatches expected pattern",
-            "WIDE11 mapping pattern did not independently exercise every required bit",
-        ])
+        self.assertEqual(result["reason"], "WIDE11 mapping pattern did not independently exercise every required bit")
+        self.assertEqual(result["inactive_bits"], ["0", "1", "8"])
 
-    def test_wide11_gp10_uart_low_others_validator_accepts_gp10_activity_and_zero_others(self) -> None:
+    def test_wide11_gp10_uart_low_others_validator_accepts_gp10_activity_without_zero_mask_claim(self) -> None:
         samples = [0, 0, 1, 1, 0, 0, 1, 1] * 4
         payload = b"".join(sample.to_bytes(2, "little") for sample in samples)
 
@@ -1616,22 +1992,27 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
 
         self.assertTrue(result["pass"], result)
         self.assertEqual(result["profile"], "gp10_uart_low_others")
-        self.assertEqual(result["zero_mask"], 0x07FE)
+        self.assertEqual(result["zero_mask"], 0)
+        self.assertFalse(result["zero_mask_validated"])
+        self.assertEqual(result["zero_mask_bits"], {})
+        self.assertEqual(result["unverified_bits"], list(range(1, 11)))
         self.assertEqual(result["gp10_values"], [0, 1])
         self.assertTrue(result["gp10_low_high_seen"])
-        self.assertEqual(result["zero_mask_violation_count"], 0)
-        self.assertIn("GP11/GP18/GP20", result["limitations"][1])
+        self.assertIn("GP11-GP20", result["limitations"][1])
+        self.assertIn("unverified", result["limitations"][1])
 
-    def test_wide11_gp10_uart_low_others_validator_rejects_crosstalk_on_low_bits(self) -> None:
+    def test_wide11_gp10_uart_low_others_validator_does_not_claim_zero_mask_for_unverified_bits(self) -> None:
         samples = [0, 1, 0, 1, 0x0002, 1, 0x0400, 0x0201]
         payload = b"".join(sample.to_bytes(2, "little") for sample in samples)
 
         result = runner.validate_wide11_gp10_uart_low_others_payload(payload, check_samples=len(samples))
 
-        self.assertFalse(result["pass"])
-        self.assertEqual(result["reason"], "WIDE11 GP10 UART low-others check saw unexpected high/crosstalk on bits1..10")
-        self.assertEqual(result["zero_mask_violation_count"], 3)
-        self.assertEqual(result["first_zero_mask_violations"][0]["unexpected_mask"], 0x0002)
+        self.assertTrue(result["pass"], result)
+        self.assertEqual(result["zero_mask"], 0)
+        self.assertFalse(result["zero_mask_validated"])
+        self.assertNotIn("zero_mask_violation_count", result)
+        self.assertEqual(result["unverified_bits"], list(range(1, 11)))
+        self.assertEqual(result["gp10_values"], [0, 1])
 
     def test_wide11_gp10_uart_low_others_validator_rejects_missing_gp10_high(self) -> None:
         payload = b"".join((0).to_bytes(2, "little") for _ in range(16))
@@ -1649,7 +2030,7 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
             "wide11-mapping",
             "--wide11-map-external-generator",
             "--wide11-map-pattern",
-            "0x1,0x2,0x4,0x8",
+            "0x1,0x2,0x4,0x7",
             "--wide11-map-hold-samples",
             "8",
             "--wide11-map-check-samples",
@@ -1657,14 +2038,17 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         ])
         self.assertEqual(args.matrix, ["wide11-mapping"])
         self.assertTrue(args.wide11_map_external_generator)
-        self.assertEqual(args.wide11_map_pattern, [1, 2, 4, 8])
+        self.assertEqual(args.wide11_map_pattern, [1, 2, 4, 7])
         self.assertEqual(args.wide11_map_hold_samples, 8)
         self.assertEqual(args.wide11_map_check_samples, 128)
         plan = runner.build_plan(args)
+        case = plan["matrices"][0]["cases"][0]
         self.assertEqual(plan["matrices"][0]["name"], "sigrok_tcp_wide11_deep_burst_mapping")
-        self.assertEqual(plan["matrices"][0]["cases"][0]["mapping_profile"], "external_4bit")
-        self.assertEqual(plan["matrices"][0]["cases"][0]["validation_scope"], "multi_channel_external_4bit")
-        self.assertTrue(plan["matrices"][0]["cases"][0]["external_generator_acknowledged"])
+        self.assertEqual(case["mapping_profile"], "external_3bit")
+        self.assertEqual(case["validation_scope"], "multi_channel_external_3bit")
+        self.assertEqual(case["fixture_driven_mapping"], {"GP10": 0, "GP11": 1, "GP18": 8})
+        self.assertEqual(case["read_only_mapping"], {"GP19": 9, "GP20": 10})
+        self.assertTrue(case["external_generator_acknowledged"])
 
     def test_wide11_mapping_cli_parses_gp10_uart_low_others_profile(self) -> None:
         args = runner.parse_args([
@@ -1688,7 +2072,9 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         self.assertEqual(case["mapping_profile"], "gp10_uart_low_others")
         self.assertEqual(case["validation_scope"], "single_channel_reduced")
         self.assertFalse(case["requires_external_generator"])
-        self.assertEqual(case["zero_mask"], 0x07FE)
+        self.assertEqual(case["zero_mask"], 0)
+        self.assertFalse(case["read_only_no_contention_verified"])
+        self.assertFalse(case["dynamic_scl_mapping_validated"])
         self.assertEqual(case["uart_stimulus"]["sent_after"], "START_RESP trigger-safe barrier")
 
     def test_wide11_mapping_cli_rejects_invalid_pattern_and_check_window(self) -> None:
@@ -1752,50 +2138,301 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         self.assertEqual(result["reason"], "exact WIDE11 deep-burst sample count not received")
         self.assertEqual(result["stimulus_profile"], "gp10_uart_low_others")
         self.assertEqual(result["validation_scope"], "single_channel_reduced")
-        self.assertFalse(result["selected_external_4bit_mapping_validated"])
+        self.assertFalse(result["selected_external_3bit_mapping_validated"])
         self.assertTrue(result["mapping_validation"]["pass"])
-        self.assertEqual(result["mapping_validation"]["zero_mask"], 0x07FE)
+        self.assertEqual(result["mapping_validation"]["zero_mask"], 0)
+        self.assertFalse(result["mapping_validation"]["zero_mask_validated"])
         self.assertTrue(result["gp10_bit0_activity_validated"])
-        self.assertTrue(result["low_others_zero_mask_validated"])
-        self.assertFalse(result["selected_gp11_gp18_gp20_high_mapping_validated"])
-        self.assertIn("not validated", result["validation_limitations"][0])
+        self.assertFalse(result["low_others_zero_mask_validated"])
+        self.assertFalse(result["selected_gp11_gp18_high_mapping_validated"])
+        self.assertEqual(result["read_only_taps"]["GP20"]["bit"], 10)
+        self.assertIn("read-only", result["validation_limitations"][0])
+        self.assertIn("not validated", result["validation_limitations"][1])
+
+    def test_http_adc_schema_accepts_canonical_eight_descriptors_and_adc0_source_voltage(self) -> None:
+        self.assertEqual(
+            [descriptor.name for descriptor in runner.ADC_DESCRIPTORS],
+            ["5v_out", "12v_out", "20v_out", "vdd_5v", "adc0", "adc1", "adc2", "adc3"],
+        )
+        self.assertEqual(
+            [descriptor.kind for descriptor in runner.ADC_DESCRIPTORS],
+            ["current", "current", "current", "current", "voltage", "voltage", "voltage", "voltage"],
+        )
+        readings = adc_http_readings()
+        result = runner.validate_http_adc_readings(readings)
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["reading_count"], 8)
+        adc0 = readings[4]
+        self.assertEqual(adc0["role"], "pd_input")
+        self.assertEqual(adc0["note"], "PD input divider; source voltage")
+        # raw/mv remain ADC-pad diagnostics; sensor_value is the firmware-provided
+        # canonical source scalar. The host must not derive it from raw/mv.
+        self.assertEqual(adc0["raw"], ADC0_PAD_RAW)
+        self.assertEqual(adc0["mv"], ADC0_PAD_MV)
+        self.assertNotEqual(ADC0_PAD_MV * 1000, ADC0_SOURCE_UV)
+        self.assertEqual(adc0["sensor_value"], {"val1": 20, "val2": 2})
+        self.assertEqual(
+            adc0["sensor_value"]["val1"] * 1_000_000 + adc0["sensor_value"]["val2"],
+            ADC0_SOURCE_UV,
+        )
+        self.assertEqual([reading["role"] for reading in readings[5:]], ["native"] * 3)
+        self.assertEqual(readings[5]["sensor_value"], {"val1": 1, "val2": 100000})
+
+    def test_http_adc_schema_rejects_order_kind_unit_and_non_signed_scalars(self) -> None:
+        mutations = {
+            "missing descriptor": lambda readings: readings.pop(),
+            "wrong order": lambda readings: readings.reverse(),
+            "wrong kind": lambda readings: readings[0].update({"sensor_channel": "voltage"}),
+            "wrong unit": lambda readings: readings[0].update({"unit": "uA"}),
+            "non-signed current": lambda readings: readings[0].update({"current_ua": 1.5}),
+            "non-signed sensor value": lambda readings: readings[7]["sensor_value"].update({"val2": True}),
+            "voltage with current fields": lambda readings: readings[4].update({"power_enabled": True}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                readings = adc_http_readings()
+                mutate(readings)
+                result = runner.validate_http_adc_readings(readings)
+                self.assertFalse(result["valid"])
+                self.assertGreater(len(result["errors"]), 0)
+
+    def test_adc_schemas_accept_negative_signed_and_absent_voltage_values(self) -> None:
+        http_readings = adc_http_readings()
+        http_readings[0].update(
+            {
+                "current_ua": -540000,
+                "sensor_value": {"val1": -1, "val2": 460000},
+                "voltage_valid": False,
+                "voltage_uv": None,
+            }
+        )
+        self.assertTrue(runner.validate_http_adc_readings(http_readings)["valid"])
+
+        single_readings = adc_ws_single_readings()
+        single_readings[0].update({"current_ua": -540000, "value": -540000, "voltage_uv": -1})
+        self.assertTrue(runner.validate_ws_adc_single_readings(single_readings)["valid"])
+
+        batch = adc_ws_batch_message()
+        batch["samples"][0]["values"][0] = -540000
+        batch["samples"][0]["voltages_uv"][0] = -1
+        self.assertTrue(runner.validate_ws_adc_batch(batch)["valid"])
+
+    def test_ws_single_adc_schema_requires_eight_readings_and_kind_unit_signed_values(self) -> None:
+        readings = adc_ws_single_readings()
+        result = runner.validate_ws_adc_single_readings(readings)
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["reading_count"], 8)
+        self.assertEqual(readings[4]["value"], ADC0_SOURCE_UV)
+        self.assertEqual(readings[4]["role"], "pd_input")
+        self.assertEqual(readings[4]["note"], "source voltage")
+        self.assertEqual([reading["role"] for reading in readings[5:]], ["native"] * 3)
+        self.assertEqual(readings[5]["value"], 1100000)
+
+        mutations = {
+            "missing descriptor": lambda items: items.pop(),
+            "wrong order": lambda items: items.reverse(),
+            "wrong kind": lambda items: items[0].update({"kind": "voltage"}),
+            "wrong unit": lambda items: items[0].update({"unit": "uV"}),
+            "non-signed value": lambda items: items[7].update({"value": 1.5}),
+            "voltage with current fields": lambda items: items[4].update({"power_enabled": True}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                items = adc_ws_single_readings()
+                mutate(items)
+                result = runner.validate_ws_adc_single_readings(items)
+                self.assertFalse(result["valid"])
+                self.assertGreater(len(result["errors"]), 0)
+
+    def test_ws_batch_adc_schema_requires_canonical_arrays_and_rejects_high_masks(self) -> None:
+        message = adc_ws_batch_message()
+        result = runner.validate_ws_adc_batch(message)
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["descriptor_count"], 8)
+        self.assertEqual(result["current_count"], 4)
+        self.assertEqual(result["max_batch_samples"], 18)
+        self.assertEqual(
+            [channel["role"] for channel in message["channels"][4:]],
+            ["pd_input", "native", "native", "native"],
+        )
+        self.assertEqual(message["channels"][4]["note"], "source voltage")
+        self.assertEqual(message["samples"][0]["values"][4], ADC0_SOURCE_UV)
+        self.assertEqual(message["samples"][0]["values"][5:8], [1100000, 2200000, 1234000])
+
+        mutations = {
+            "channels": lambda batch: batch["channels"].pop(),
+            "values": lambda batch: batch["samples"][0]["values"].pop(),
+            "voltages": lambda batch: batch["samples"][0]["voltages_uv"].pop(),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                batch = adc_ws_batch_message()
+                mutate(batch)
+                result = runner.validate_ws_adc_batch(batch)
+                self.assertFalse(result["valid"])
+                self.assertGreater(len(result["errors"]), 0)
+
+        for mask_field in ("power_enabled_mask", "voltage_valid_mask"):
+            for invalid_mask in (0x10, 0x100, -1, "15", True):
+                with self.subTest(mask_field=mask_field, mask=invalid_mask):
+                    batch = adc_ws_batch_message()
+                    batch["samples"][0][mask_field] = invalid_mask
+                    result = runner.validate_ws_adc_batch(batch)
+                    self.assertFalse(result["valid"])
+                    self.assertTrue(any(mask_field in error for error in result["errors"]))
+
+    def test_ws_batch_adc_schema_accepts_eighteen_samples_and_rejects_nineteen(self) -> None:
+        accepted = adc_ws_batch_message([adc_ws_batch_sample(seq) for seq in range(1, 19)])
+        self.assertTrue(runner.validate_ws_adc_batch(accepted)["valid"])
+        rejected = adc_ws_batch_message([adc_ws_batch_sample(seq) for seq in range(1, 20)])
+        result = runner.validate_ws_adc_batch(rejected)
+        self.assertFalse(result["valid"])
+        self.assertTrue(any("at most 18" in error for error in result["errors"]))
+
+    def test_adc_http_health_requires_canonical_schema_not_just_nonempty_readings(self) -> None:
+        valid_payload = {"ok": True, "readings": adc_http_readings(), "_http_status": 200}
+        with mock.patch.object(runner, "http_json_request", return_value=valid_payload):
+            healthy = runner.adc_http_health("http://board", 1.0)
+        self.assertTrue(healthy["ok"])
+        self.assertTrue(healthy["schema_valid"])
+        self.assertEqual(healthy["reading_count"], 8)
+        self.assertEqual(healthy["schema_errors"], [])
+
+        invalid_payload = copy.deepcopy(valid_payload)
+        invalid_payload["readings"].pop()
+        with mock.patch.object(runner, "http_json_request", return_value=invalid_payload):
+            unhealthy = runner.adc_http_health("http://board", 1.0)
+        self.assertFalse(unhealthy["ok"])
+        self.assertFalse(unhealthy["schema_valid"])
+        self.assertEqual(unhealthy["reading_count"], 7)
+        self.assertGreater(len(unhealthy["schema_errors"]), 0)
 
     def test_telemetry_record_from_message_accepts_single_and_batch_adc(self) -> None:
-        single = runner.telemetry_record_from_message({"type": "telemetry", "topic": "adc", "sequence": 7, "sample_sequence": 17, "uptime_us": 100, "device_t_mono_us": 101}, 1.25)
-        self.assertEqual(single["sample_sequence"], 17)
-        self.assertEqual(single["received_monotonic_s"], 1.25)
+        single_message = json.loads(adc_ws_single_message(7, uptime_us=100, device_t_mono_us=101))
+        single_message["sample_sequence"] = 17
+        single = runner.telemetry_record_from_message(single_message, 1.25)
+        self.assertEqual(single.schema_errors, ())
+        self.assertIsNotNone(single.record)
+        self.assertEqual(single.record["sample_sequence"], 17)
+        self.assertEqual(single.record["received_monotonic_s"], 1.25)
 
-        batch = runner.telemetry_record_from_message({
-            "type": "telemetry-batch",
-            "topic": "adc",
-            "dropped_samples": 2,
-            "samples": [
-                {"sequence": 1, "sample_sequence": 11, "uptime_us": 10, "device_t_mono_us": 11},
-                {"sequence": 2, "sample_sequence": 12, "uptime_us": 20, "device_t_mono_us": 21},
-            ],
-        }, 2.0)
-        self.assertEqual(batch["sample_sequence"], 12)
-        self.assertEqual(batch["batch_sample_count"], 2)
-        self.assertEqual(batch["dropped_samples"], 2)
-        self.assertIsNone(runner.telemetry_record_from_message({"type": "snapshot", "topic": "status"}, 0.0))
+        first_batch_sample = adc_ws_batch_sample(1, uptime_us=10)
+        first_batch_sample.update({"sample_sequence": 11, "device_t_mono_us": 11})
+        last_batch_sample = adc_ws_batch_sample(2, uptime_us=20)
+        last_batch_sample.update({"sample_sequence": 12, "device_t_mono_us": 21})
+        batch_message = adc_ws_batch_message([first_batch_sample, last_batch_sample])
+        batch_message["dropped_samples"] = 2
+        batch = runner.telemetry_record_from_message(batch_message, 2.0)
+        self.assertEqual(batch.schema_errors, ())
+        self.assertIsNotNone(batch.record)
+        self.assertEqual(batch.record["sample_sequence"], 12)
+        self.assertEqual(batch.record["batch_sample_count"], 2)
+        self.assertEqual(batch.record["dropped_samples"], 2)
+        non_telemetry = runner.telemetry_record_from_message({"type": "snapshot", "topic": "status"}, 0.0)
+        self.assertIsNone(non_telemetry.record)
+        self.assertEqual(non_telemetry.schema_errors, ())
+
+    def test_telemetry_record_from_message_rejects_incomplete_adc_schema(self) -> None:
+        single_message = json.loads(adc_ws_single_message(3))
+        single_message["readings"].pop()
+        single = runner.telemetry_record_from_message(single_message, 0.0)
+        self.assertIsNone(single.record)
+        self.assertGreater(len(single.schema_errors), 0)
+
+        batch_message = adc_ws_batch_message()
+        batch_message["samples"][0]["values"].pop()
+        batch = runner.telemetry_record_from_message(batch_message, 0.0)
+        self.assertIsNone(batch.record)
+        self.assertGreater(len(batch.schema_errors), 0)
+
+    def test_telemetry_live_topic_claiming_adc_schema_is_validated(self) -> None:
+        message = json.loads(adc_ws_single_message(1))
+        message["topic"] = "live"
+        valid = runner.telemetry_record_from_message(message, 0.0)
+        self.assertIsNotNone(valid.record)
+        self.assertEqual(valid.schema_errors, ())
+
+        message["readings"].pop()
+        invalid = runner.telemetry_record_from_message(message, 0.0)
+        self.assertIsNone(invalid.record)
+        self.assertGreater(len(invalid.schema_errors), 0)
+
+    def test_telemetry_read_until_records_invalid_claiming_frames_as_schema_errors(self) -> None:
+        missing_adc3 = json.loads(adc_ws_single_message(1))
+        missing_adc3["readings"].pop()
+        invalid_mask = adc_ws_batch_message()
+        invalid_mask["samples"][0]["voltage_valid_mask"] = 0x10
+        ws = FakeJsonWsConnection([
+            json.dumps({"type": "snapshot", "topic": "status"}),
+            json.dumps(missing_adc3),
+            json.dumps(invalid_mask),
+            adc_ws_single_message(2),
+        ])
+        result = runner.telemetry_read_until(ws, timeout_s=1.0, min_records=1, phase="baseline")
+        self.assertEqual(result["record_count"], 1)
+        self.assertEqual(result["schema_errors"], 2)
+        self.assertEqual(result["other_json"], 1)
+        self.assertEqual(len(result["schema_error_records"]), 2)
+        self.assertFalse(result["connected"])
+        self.assertGreaterEqual(len(result["errors"]), 2)
+
+    def test_telemetry_overlap_missing_adc3_fails_pause_observation(self) -> None:
+        message = json.loads(adc_ws_single_message(1))
+        message["readings"].pop()
+        ws = FakeJsonWsConnection([json.dumps(message)])
+        worker = mock.Mock()
+        states = [True, False]
+        worker.is_alive.side_effect = lambda: states.pop(0) if states else False
+        with mock.patch.object(runner.time, "monotonic", side_effect=[0.0, 0.01, 0.10, 0.11]):
+            result = runner.telemetry_read_during_overlap(ws, start_monotonic_s=0.0, worker=worker, timeout_s=1.0)
+        self.assertFalse(result["expected_pause_observed"])
+        self.assertEqual(result["schema_errors"], 1)
+        self.assertEqual(result["pause_record_count"], 0)
+        self.assertFalse(result["connected"])
+        self.assertGreater(len(result["errors"]), 0)
+
+    def test_telemetry_overlap_invalid_batch_length_or_mask_fails_pause(self) -> None:
+        mutations = {
+            "values length": lambda message: message["samples"][0]["values"].pop(),
+            "power mask": lambda message: message["samples"][0].update({"power_enabled_mask": 0x10}),
+            "voltage mask": lambda message: message["samples"][0].update({"voltage_valid_mask": 0x100}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                message = adc_ws_batch_message()
+                mutate(message)
+                ws = FakeJsonWsConnection([json.dumps(message)])
+                worker = mock.Mock()
+                states = [True, False]
+                worker.is_alive.side_effect = lambda: states.pop(0) if states else False
+                with mock.patch.object(runner.time, "monotonic", side_effect=[0.0, 0.01, 0.10, 0.11]):
+                    result = runner.telemetry_read_during_overlap(
+                        ws, start_monotonic_s=0.0, worker=worker, timeout_s=1.0
+                    )
+                self.assertFalse(result["expected_pause_observed"])
+                self.assertEqual(result["schema_errors"], 1)
+                self.assertEqual(result["pause_record_count"], 0)
+                self.assertFalse(result["connected"])
+                self.assertGreater(len(result["errors"]), 0)
 
     def test_telemetry_read_until_flags_binary_and_malformed_without_disconnect(self) -> None:
         ws = FakeJsonWsConnection([
             b"binary",
             "not json",
-            '{"type":"telemetry","topic":"adc","sequence":3,"sample_sequence":30,"uptime_us":1,"device_t_mono_us":2}',
+            adc_ws_single_message(3, uptime_us=1, device_t_mono_us=2),
         ])
         result = runner.telemetry_read_until(ws, timeout_s=1.0, min_records=1, phase="baseline")
         self.assertEqual(result["record_count"], 1)
         self.assertEqual(result["binary_frames"], 1)
         self.assertEqual(result["malformed_json"], 1)
+        self.assertEqual(result["schema_errors"], 0)
         self.assertFalse(result["connected"])
 
     def test_telemetry_overlap_distinguishes_grace_from_pause_pollution(self) -> None:
         ws = FakeJsonWsConnection([
-            '{"type":"telemetry","topic":"adc","sequence":1,"sample_sequence":1}',
+            adc_ws_single_message(1),
             TimeoutError("pause"),
-            '{"type":"telemetry","topic":"adc","sequence":2,"sample_sequence":2}',
+            adc_ws_single_message(2),
         ])
         worker = mock.Mock()
         states = [True, True, True, False]
@@ -1820,16 +2457,17 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         self.assertEqual(result["pause_record_count"], 0)
         self.assertEqual(result["binary_frames"], 0)
         self.assertEqual(result["malformed_json"], 0)
+        self.assertEqual(result["schema_errors"], 0)
         self.assertEqual(result["recv_timeouts"], 2)
         self.assertEqual(result["errors"], [])
 
     def test_telemetry_overlap_uses_sequence_reset_as_inferred_release(self) -> None:
         grace_frames: list[object] = [
-            f'{{"type":"telemetry","topic":"adc","sequence":{seq},"sample_sequence":{seq},"uptime_us":{1000 + seq},"device_t_mono_us":{1000 + seq}}}'
+            adc_ws_single_message(seq, uptime_us=1000 + seq, device_t_mono_us=1000 + seq)
             for seq in range(13, 26)
         ]
         reset_frames: list[object] = [
-            f'{{"type":"telemetry","topic":"adc","sequence":{seq},"sample_sequence":{seq},"uptime_us":{2000 + seq},"device_t_mono_us":{2000 + seq}}}'
+            adc_ws_single_message(seq, uptime_us=2000 + seq, device_t_mono_us=2000 + seq)
             for seq in range(1, 10)
         ]
         ws = FakeJsonWsConnection(grace_frames + reset_frames)
@@ -1861,8 +2499,8 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
 
     def test_telemetry_overlap_fails_same_epoch_post_grace_before_reset(self) -> None:
         ws = FakeJsonWsConnection([
-            '{"type":"telemetry","topic":"adc","sequence":13,"sample_sequence":13,"uptime_us":1013,"device_t_mono_us":1013}',
-            '{"type":"telemetry","topic":"adc","sequence":14,"sample_sequence":14,"uptime_us":1014,"device_t_mono_us":1014}',
+            adc_ws_single_message(13, uptime_us=1013, device_t_mono_us=1013),
+            adc_ws_single_message(14, uptime_us=1014, device_t_mono_us=1014),
         ])
         worker = mock.Mock()
         states = [True, True, False]
@@ -1927,7 +2565,7 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
             mock.patch.object(runner, "telemetry_read_until", side_effect=[baseline, post]),
             mock.patch.object(runner, "telemetry_read_during_overlap", return_value=overlap),
             mock.patch.object(runner, "sigrok_tcp_wide11_deep_burst_raw_capture", side_effect=fake_burst),
-            mock.patch.object(runner, "adc_http_health", return_value={"ok": True}),
+            mock.patch.object(runner, "adc_http_health", return_value={"ok": True, "schema_valid": True, "reading_count": 8, "schema_errors": []}),
         ):
             result = runner.sigrok_tcp_wide11_telemetry_isolation_case(args)
         self.assertTrue(result["pass"], result)
@@ -1938,6 +2576,38 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
         self.assertTrue(result["post_release_valid_epoch"])
         self.assertEqual(result["raw_tcp_wide11_burst"]["stats"]["data_frames"], 98)
         self.assertTrue(fake_ws.closed)
+
+    def test_wide11_telemetry_isolation_case_rejects_schema_errors_during_pause(self) -> None:
+        args = runner.parse_args(["--matrix", "wide11-telemetry-isolation", "--telemetry-isolation-baseline-samples", "1", "--telemetry-isolation-post-release-samples", "1"])
+        fake_ws = FakeJsonWsConnection([])
+
+        class WsModule:
+            @staticmethod
+            def create_connection(url: str, timeout: float) -> FakeJsonWsConnection:
+                return fake_ws
+
+        baseline = {"phase": "baseline", "records": [{"sample_sequence": 10, "device_t_mono_us": 868824800, "uptime_us": 868824800, "received_monotonic_s": 1.0}], "record_count": 1, "connected": True, "schema_errors": 0, "malformed_json": 0, "binary_frames": 0, "errors": []}
+        overlap = {"phase": "overlap_pause", "connected": True, "expected_pause_observed": True, "pause_record_count": 0, "schema_errors": 1, "schema_error_records": [{"type": "telemetry", "topic": "adc", "errors": ["missing adc3"]}], "malformed_json": 0, "binary_frames": 0, "recv_timeouts": 1, "errors": ["schema:telemetry:missing adc3"], "pre_pause_delivery_grace_records": []}
+        post = {"phase": "post_release", "records": [{"sample_sequence": 1, "device_t_mono_us": 869354700, "uptime_us": 869354700, "received_monotonic_s": 2.0}], "record_count": 1, "connected": True, "schema_errors": 0, "malformed_json": 0, "binary_frames": 0, "errors": []}
+        raw = {"ok": True, "reason": "ok", "stats": {"received_sample_count": 100000, "data_frames": 98, "sample_index_gaps": 0}}
+
+        def fake_burst(host: str, port: int, timeout_s: float, *, on_start_resp=None):
+            if callable(on_start_resp):
+                on_start_resp({"start_resp_monotonic_s": 1.5})
+            return raw
+
+        with (
+            mock.patch.object(runner, "load_websocket_module", return_value=WsModule),
+            mock.patch.object(runner, "create_live_session_ws_url", return_value="ws://telemetry"),
+            mock.patch.object(runner, "telemetry_subscribe", return_value={"connected": True, "schema_errors": 0}),
+            mock.patch.object(runner, "telemetry_read_until", side_effect=[baseline, post]),
+            mock.patch.object(runner, "telemetry_read_during_overlap", return_value=overlap),
+            mock.patch.object(runner, "sigrok_tcp_wide11_deep_burst_raw_capture", side_effect=fake_burst),
+            mock.patch.object(runner, "adc_http_health", return_value={"ok": True, "schema_valid": True, "reading_count": 8, "schema_errors": []}),
+        ):
+            result = runner.sigrok_tcp_wide11_telemetry_isolation_case(args)
+        self.assertFalse(result["pass"])
+        self.assertIn("schema", result["reason"])
 
     def test_wide11_telemetry_isolation_case_accepts_reset_epoch_before_helper_return(self) -> None:
         args = runner.parse_args(["--matrix", "wide11-telemetry-isolation", "--telemetry-isolation-baseline-samples", "1", "--telemetry-isolation-post-release-samples", "2"])
@@ -1966,7 +2636,7 @@ class LogicAnalyzerHilPerfTests(unittest.TestCase):
             mock.patch.object(runner, "telemetry_read_until", side_effect=[baseline, post_after_helper]),
             mock.patch.object(runner, "telemetry_read_during_overlap", return_value=overlap),
             mock.patch.object(runner, "sigrok_tcp_wide11_deep_burst_raw_capture", side_effect=fake_burst),
-            mock.patch.object(runner, "adc_http_health", return_value={"ok": True}),
+            mock.patch.object(runner, "adc_http_health", return_value={"ok": True, "schema_valid": True, "reading_count": 8, "schema_errors": []}),
         ):
             result = runner.sigrok_tcp_wide11_telemetry_isolation_case(args)
         self.assertTrue(result["pass"], result)

@@ -4,7 +4,7 @@ import type { BoardSnapshot, MemoryPressureSnapshot } from "@/lib/types";
 import type { OtaStatus } from "@/lib/ota";
 import { cn, formatBytes, formatUptime } from "@/lib/utils";
 import { useI18n } from "@/lib/i18n";
-import { powerOutputIsOn, USER_POWER_RAILS } from "@/lib/power";
+import { powerOutputIsOn, POWER_STATE_STALE_MS, USER_POWER_RAILS } from "@/lib/power";
 import { LinkrLogo } from "./LinkrLogo";
 import { ThemeMenu } from "./ThemeMenu";
 
@@ -33,7 +33,12 @@ export function StatusBar({
   onRefresh,
   ota,
   logicAnalyzerActive,
-  uartBridgeActive,
+  onSetVdd5v,
+  powerDisabled = false,
+  powerStale = !connected,
+  powerUpdatedAt = null,
+  powerBusy = false,
+  powerError = null,
 }: {
   snapshot: BoardSnapshot;
   connected: boolean;
@@ -46,7 +51,12 @@ export function StatusBar({
   onRefresh: () => void;
   ota?: OtaStatus | null;
   logicAnalyzerActive: boolean;
-  uartBridgeActive: boolean;
+  onSetVdd5v?: (on: boolean) => Promise<void>;
+  powerDisabled?: boolean;
+  powerStale?: boolean;
+  powerUpdatedAt?: number | null;
+  powerBusy?: boolean;
+  powerError?: string | null;
 }) {
   const { t, lang, setLang } = useI18n();
   const logoState = loading ? "connecting" : connected ? "ready" : "offline";
@@ -56,6 +66,21 @@ export function StatusBar({
     powerOutputIsOn(outputs.get(USER_POWER_RAILS[1])),
     powerOutputIsOn(outputs.get(USER_POWER_RAILS[2])),
   ];
+  const vdd5vOutput = outputs.get("vdd_5v");
+  const vdd5vOn = vdd5vOutput?.state === "on" ? true : vdd5vOutput?.state === "off" ? false : null;
+  const powerExpired = powerUpdatedAt == null || Date.now() - powerUpdatedAt >= POWER_STATE_STALE_MS;
+  const powerBlocked = powerBusy || powerDisabled || powerStale || powerExpired || !connected || loading || !onSetVdd5v ||
+    !vdd5vOutput?.controllable || vdd5vOn == null;
+  const toggleVdd5v = () => {
+    if (powerBlocked || vdd5vOn == null) return;
+    // The App-owned action owns confirmation, pending and error state for both
+    // this entry and the hardware drawer. Never confirm a second time here.
+    void onSetVdd5v?.(!vdd5vOn).catch(() => {});
+  };
+  const powerStateLabel = t(vdd5vOn == null ? "status.vdd5v.unknown" : vdd5vOn ? "power.on" : "power.off");
+  const powerStatus = powerBusy
+    ? `${powerStateLabel} · ${t("status.vdd5v.pending")}`
+    : powerStale || powerExpired ? `${powerStateLabel} · ${t("snapshot.readOnly")}` : powerStateLabel;
 
   const { temperature: temp, cpu, heap, memory, runtime } = snapshot.monitoring;
   const uptime = runtime.uptime_seconds;
@@ -151,25 +176,46 @@ export function StatusBar({
   return (
     <header className="sticky top-0 z-30 border-b border-line/80 bg-panel/95">
       <div className="mx-auto flex min-h-14 max-w-[1440px] flex-wrap items-center gap-x-5 px-6 md:flex-nowrap">
-        <div className="order-1 flex min-w-0 shrink-0 items-center gap-3 md:w-[360px]">
+        <div
+          data-testid="status-identity"
+          className="order-1 flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-x-3 gap-y-1 md:w-[360px] md:flex-nowrap"
+        >
           <h1 className="sr-only">{t("app.title")}</h1>
           <LinkrLogo
             state={logoState}
             rails={rails}
             logicAnalyzerActive={logicAnalyzerActive}
-            uartBridgeActive={uartBridgeActive}
+            vdd5v={{
+              on: vdd5vOn,
+              pending: powerBusy,
+              disabled: powerBlocked,
+              label: t("power.railSwitch", { rail: "vdd_5v" }),
+              status: powerStatus,
+              onToggle: () => void toggleVdd5v(),
+            }}
           />
-          <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-panel2/70 px-2 py-1 text-[11px] text-ink-dim">
-            <span data-testid="status-mcu">{snapshot.mcu?.toUpperCase() || "—"}</span>
+          <div
+            data-testid="status-identity-chip"
+            className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 whitespace-normal rounded-lg bg-panel2/70 px-2 py-1 text-[11px] text-ink-dim [overflow-wrap:anywhere] sm:flex-nowrap sm:whitespace-nowrap"
+          >
+            <span data-testid="status-mcu" className="min-w-0">{snapshot.mcu?.toUpperCase() || "—"}</span>
             <span aria-hidden="true">·</span>
-            <span data-testid="status-usb" className="min-w-20">{snapshot.usb || "—"}</span>
+            <span data-testid="status-usb" className="min-w-0 sm:min-w-20">{snapshot.usb || "—"}</span>
           </div>
         </div>
 
         <div
           data-testid="status-details"
-          className="order-3 flex w-full min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap py-2 text-[11px] text-ink-dim md:order-2 md:w-auto md:flex-1 md:justify-center md:py-0"
+          className="order-3 flex w-full min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap py-2 text-[11px] text-ink-dim md:order-2 md:w-auto md:flex-1 md:py-0"
         >
+          {/* Reserve normal-flow space instead of floating over the logo or workspace tabs. */}
+          <span
+            data-testid="logo-vdd5v-status"
+            aria-hidden="true"
+            className="header-power-status rounded-lg border border-line/60 bg-panel2/45 px-2 py-1 font-medium leading-4 text-ink transition-colors"
+          >
+            <span className="font-mono">vdd_5v</span> · {powerStatus}
+          </span>
           <span
             data-testid="status-connection"
             role="status"
@@ -271,7 +317,9 @@ export function StatusBar({
             <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
           </Button>
         </div>
+
       </div>
+      {powerError && <p role="alert" className="mx-auto max-w-[1440px] px-6 pb-2 text-xs text-danger">{powerError}</p>}
     </header>
   );
 }

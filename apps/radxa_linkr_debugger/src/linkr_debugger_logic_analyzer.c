@@ -8,6 +8,8 @@
 #include "linkr_debugger_logic_analyzer.h"
 
 #include "linkr_debugger_capture_arena.h"
+#include "linkr_debugger_capture_gpio_guard.h"
+#include "linkr_debugger_serial.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -86,9 +88,209 @@ static uint8_t la_pin_at(const struct linkr_debugger_la_config *config, uint8_t 
 	return (uint8_t)(config->pin_base + index);
 }
 
+#if defined(LINKR_DEBUGGER_LA_HOST_TEST)
+#if !defined(LINKR_DEBUGGER_CONTROL_GPIO_HOST_TEST)
+/* Planning-only host tests do not link the control runtime. The ownership
+ * integration test instead links the production claim/release and setters. */
+int linkr_debugger_capture_gpio_claim(uint32_t pin_mask, uint32_t generation)
+{
+	(void)pin_mask;
+	(void)generation;
+	return 0;
+}
+
+void linkr_debugger_capture_gpio_release(uint32_t generation)
+{
+	(void)generation;
+}
+#endif
+__attribute__((weak)) int linkr_debugger_serial_runtime_pause(void)
+{
+	return 0;
+}
+
+__attribute__((weak)) int linkr_debugger_serial_runtime_resume(void)
+{
+	return 0;
+}
+
+__attribute__((weak)) int linkr_debugger_serial_status_snapshot(
+	struct linkr_debugger_serial_status *status)
+{
+	if (status == NULL) {
+		return -EINVAL;
+	}
+	memset(status, 0, sizeof(*status));
+	status->state = LINKR_DEBUGGER_SERIAL_PAUSED;
+	return 0;
+}
+#endif
+
+static bool la_j4_serial_paused;
+static uint32_t la_gpio_next_generation;
+static uint32_t la_gpio_generation;
+static void la_start_prepare_clear_active_locked(void);
+
+static uint32_t la_lane_gpio_mask(uint8_t base, uint8_t count)
+{
+	return ((UINT32_C(1) << count) - 1U) << base;
+}
+
+static int la_claim_gpio_locked(uint32_t mask)
+{
+	int ret;
+
+	if (++la_gpio_next_generation == 0U) {
+		la_gpio_next_generation++;
+	}
+	ret = linkr_debugger_capture_gpio_claim(mask, la_gpio_next_generation);
+	if (ret == 0) {
+		la_gpio_generation = la_gpio_next_generation;
+	}
+	return ret;
+}
+
+static int la_claim_burst_gpio_locked(const struct linkr_debugger_la_packed_burst_plan *plan)
+{
+	uint32_t mask = 0U;
+
+	for (uint8_t i = 0U; i < plan->lane_count; i++) {
+		mask |= la_lane_gpio_mask(plan->lanes[i].pin_base, plan->lanes[i].pin_count);
+	}
+	return la_claim_gpio_locked(mask);
+}
+
+static int la_claim_ring_gpio_locked(const struct linkr_debugger_la_packed_ring_plan *plan)
+{
+	uint32_t mask = 0U;
+
+	for (uint8_t i = 0U; i < plan->lane_count; i++) {
+		mask |= la_lane_gpio_mask(plan->lanes[i].pin_base, plan->lanes[i].pin_count);
+	}
+	return la_claim_gpio_locked(mask);
+}
+
+static void la_release_gpio_locked(void)
+{
+	linkr_debugger_capture_gpio_release(la_gpio_generation);
+	la_gpio_generation = 0U;
+}
+
+static bool la_pin_span_claims_j4_uart(uint8_t pin_base, uint8_t pin_count)
+{
+	uint16_t pin_end = (uint16_t)pin_base + pin_count;
+
+	return pin_count > 0U && pin_base <= 11U && pin_end > 10U;
+}
+
+#if !defined(LINKR_DEBUGGER_LA_HOST_TEST)
+static bool la_packed_burst_plan_claims_j4_uart(
+	const struct linkr_debugger_la_packed_burst_plan *plan)
+{
+	if (plan == NULL) {
+		return false;
+	}
+	for (uint8_t lane = 0U; lane < plan->lane_count; lane++) {
+		if (la_pin_span_claims_j4_uart(plan->lanes[lane].pin_base,
+		    plan->lanes[lane].pin_count)) {
+			return true;
+		}
+	}
+	return false;
+}
+#endif
+
+static bool la_packed_ring_plan_claims_j4_uart(
+	const struct linkr_debugger_la_packed_ring_plan *plan)
+{
+	if (plan == NULL) {
+		return false;
+	}
+	for (uint8_t lane = 0U; lane < plan->lane_count; lane++) {
+		if (la_pin_span_claims_j4_uart(plan->lanes[lane].pin_base,
+		    plan->lanes[lane].pin_count)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static int la_pause_j4_serial_locked(bool claims_j4_uart)
+{
+	struct linkr_debugger_serial_status status;
+	int pause_ret;
+	int ret;
+
+	if (!claims_j4_uart) {
+		return 0;
+	}
+	if (la_j4_serial_paused) {
+		return -EBUSY;
+	}
+
+	pause_ret = linkr_debugger_serial_runtime_pause();
+	if (pause_ret != 0) {
+		return pause_ret;
+	}
+
+	/* A zero return and a PAUSED snapshot are both required before any PIO
+	 * or pinmux configuration takes ownership. Negative returns leave the
+	 * runtime READY and must never be treated as physical UART quiescence.
+	 */
+	ret = linkr_debugger_serial_status_snapshot(&status);
+	if (ret < 0) {
+		return ret;
+	}
+	if (status.state != LINKR_DEBUGGER_SERIAL_PAUSED) {
+		return -EIO;
+	}
+	la_j4_serial_paused = true;
+
+	return 0;
+}
+
+static void la_resume_j4_serial_after_mux_restore_locked(void)
+{
+	int ret;
+
+	if (!la_j4_serial_paused) {
+		return;
+	}
+	la_j4_serial_paused = false;
+	ret = linkr_debugger_serial_runtime_resume();
+#if !defined(LINKR_DEBUGGER_LA_HOST_TEST)
+	if (ret < 0) {
+		LOG_WRN("J4 serial resume failed after logic-analyzer cleanup: %d", ret);
+	}
+#else
+	(void)ret;
+#endif
+}
+
 static bool la_pin_is_safe(uint8_t pin)
 {
 	return pin >= 7U && pin <= 20U;
+}
+
+static inline bool la_pin_is_pio_i2c_tap(uint8_t pin)
+{
+#if defined(DT_NODE_EXISTS)
+#if DT_NODE_EXISTS(DT_NODELABEL(pio_i2c0))
+	/*
+	 * x1.2 brings the PIO I2C SDA/SCL out on J8 at GP20/GP21. The LA may
+	 * sample GP20 as a read-only tap, but must not change its function or
+	 * direction: PIO0 keeps driving the INA226/CH224A bus while PIO2 reads
+	 * the pad input. GP21 is not in the LA range but stays reserved too.
+	 */
+	return pin == 20U || pin == 21U;
+#else
+	(void)pin;
+	return false;
+#endif
+#else
+	(void)pin;
+	return false;
+#endif
 }
 
 static bool la_is_packed_physical_plan_supported(
@@ -926,28 +1128,55 @@ static int la_stream_sink_write_fast8_payload(
 	uint16_t *values_and)
 {
 	const struct linkr_debugger_la_packed_ring_lane *lane = &plan->lanes[0];
+	uint8_t selected_count = plan->selected_pin_count;
+	uint8_t first_pin;
+	uint8_t shift;
+	uint8_t mask;
 
 	if (plan->kind != LINKR_DEBUGGER_LA_HARDWARE_PLAN_FAST8_PACKED ||
 	    plan->lane_count != 1U || plan->bytes_per_sample != 1U ||
-	    !la_stream_selected_pins_match(plan, 10U, 8U) ||
 	    lane->pin_base != 10U || lane->pin_count != 8U ||
 	    lane->bits_per_sample != 8U || lane->autopush_bits != 32U ||
 	    lane->samples_per_word != 4U || lane->sample_capacity == 0U ||
 	    sample_count > lane->sample_capacity ||
 	    lane->sample_capacity != plan->sample_capacity ||
 	    lane->word_count != lane->sample_capacity / 4U ||
-	    lane_words[0] == NULL || lane_word_counts[0] != lane->word_count) {
+	    lane_words[0] == NULL || lane_word_counts[0] != lane->word_count ||
+	    selected_count == 0U || selected_count > lane->pin_count) {
 		return -ENOTSUP;
 	}
+	first_pin = plan->selected_pins[0];
+	if (first_pin < lane->pin_base) {
+		return -ENOTSUP;
+	}
+	shift = (uint8_t)(first_pin - lane->pin_base);
+	if (shift >= lane->pin_count || selected_count > lane->pin_count - shift) {
+		return -ENOTSUP;
+	}
+	for (uint8_t i = 0U; i < selected_count; i++) {
+		if (plan->selected_pins[i] != (uint8_t)(first_pin + i)) {
+			return -ENOTSUP;
+		}
+	}
+	mask = (uint8_t)((1U << selected_count) - 1U);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 	const uint8_t *ring = (const uint8_t *)lane_words[0];
 	uint32_t ring_index = (uint32_t)(first_sample % lane->sample_capacity);
 	size_t first_len = sample_count < lane->sample_capacity - ring_index ?
 		sample_count : lane->sample_capacity - ring_index;
 
-	memcpy(payload, ring + ring_index, first_len);
-	if (first_len < sample_count) {
-		memcpy(payload + first_len, ring, sample_count - first_len);
+	if (shift == 0U && selected_count == lane->pin_count) {
+		memcpy(payload, ring + ring_index, first_len);
+		if (first_len < sample_count) {
+			memcpy(payload + first_len, ring, sample_count - first_len);
+		}
+	} else {
+		for (size_t i = 0U; i < first_len; i++) {
+			payload[i] = (uint8_t)((ring[ring_index + i] >> shift) & mask);
+		}
+		for (size_t i = first_len; i < sample_count; i++) {
+			payload[i] = (uint8_t)((ring[i - first_len] >> shift) & mask);
+		}
 	}
 #else
 	return -ENOTSUP;
@@ -2990,16 +3219,26 @@ static void la_stream_ring_wait_idle_if_needed(void)
 
 static void la_stream_stop_and_cleanup(enum linkr_debugger_la_state state)
 {
+	uint32_t generation;
+	uint32_t gpio_generation;
+
 	k_mutex_lock(&la_mutex, K_FOREVER);
 	la_stream_request_inactive_locked();
+	generation = la_generation;
+	gpio_generation = la_gpio_generation;
 	k_mutex_unlock(&la_mutex);
 
 	la_stream_ring_wait_idle_if_needed();
 	la_stream_ring_consumer_set_priority(false);
 
 	k_mutex_lock(&la_mutex, K_FOREVER);
+	if (generation != la_generation || gpio_generation != la_gpio_generation) {
+		k_mutex_unlock(&la_mutex);
+		return;
+	}
 	la_cleanup_locked();
 	la_stream_clear_callback_locked();
+	la_start_prepare_clear_active_locked();
 	la_capture.state = state;
 	la_capture.samples = NULL;
 	k_mutex_unlock(&la_mutex);
@@ -3013,15 +3252,35 @@ static uint32_t la_actual_rate_from_hw(uint32_t requested_rate)
 static void la_restore_configured_pins(void)
 {
 	const struct device *gpio_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+	bool restore_j4_uart = false;
 
 	for (uint8_t i = 0U; i < la_configured_pin_count; i++) {
 		uint8_t pin = la_configured_pins[i];
 
+		if (la_pin_is_pio_i2c_tap(pin)) {
+			continue;
+		}
+		if (pin == 10U || pin == 11U) {
+			restore_j4_uart = true;
+			continue;
+		}
 		gpio_set_function(pin, GPIO_FUNC_SIO);
 		gpio_set_dir(pin, false);
 		(void)gpio_pin_configure(gpio_dev, pin, GPIO_INPUT);
 	}
+	if (restore_j4_uart) {
+		/* FAST8/WIDE11 temporarily own GP10/11 through PIO2. Restore the
+		 * RP2350 auxiliary UART1 TX/RX mux used by the J4 serial runtime rather
+		 * than leaving both pins as SIO inputs until reboot.
+		 */
+		gpio_set_function(10U, GPIO_FUNC_UART_AUX);
+		gpio_set_input_enabled(10U, false);
+		gpio_set_function(11U, GPIO_FUNC_UART_AUX);
+		gpio_set_input_enabled(11U, true);
+	}
 	la_configured_pin_count = 0U;
+	la_resume_j4_serial_after_mux_restore_locked();
+	la_release_gpio_locked();
 }
 
 static void la_cleanup_locked(void)
@@ -3029,6 +3288,7 @@ static void la_cleanup_locked(void)
 	PIO pio;
 
 	if (!device_is_ready(la_pio_dev)) {
+		la_restore_configured_pins();
 		return;
 	}
 	la_packed_burst_cleanup_locked();
@@ -3262,6 +3522,7 @@ static void la_packed_burst_work_handler(struct k_work *work)
 	struct linkr_debugger_capture_arena_lease lease;
 	bool have_sink;
 	bool have_lease;
+	uint32_t generation;
 
 	ARG_UNUSED(work);
 
@@ -3270,6 +3531,7 @@ static void la_packed_burst_work_handler(struct k_work *work)
 		k_mutex_unlock(&la_mutex);
 		return;
 	}
+	generation = la_generation;
 	if (la_packed_sm_a_claimed) {
 		pio_sm_set_enabled(pio_rpi_pico_get_pio(la_pio_dev), (uint)la_packed_sm_a, false);
 	}
@@ -3310,9 +3572,11 @@ static void la_packed_burst_work_handler(struct k_work *work)
 		}
 		if (!have_sink) {
 			k_mutex_lock(&la_mutex, K_FOREVER);
-			la_capture.state = status == LINKR_DEBUGGER_LA_RING_POLL_OK ?
-				LINKR_DEBUGGER_LA_STATE_DONE : LINKR_DEBUGGER_LA_STATE_ERROR;
-			la_cleanup_locked();
+			if (generation == la_generation) {
+				la_capture.state = status == LINKR_DEBUGGER_LA_RING_POLL_OK ?
+					LINKR_DEBUGGER_LA_STATE_DONE : LINKR_DEBUGGER_LA_STATE_ERROR;
+				la_cleanup_locked();
+			}
 			k_mutex_unlock(&la_mutex);
 		} else {
 			/* Arena release is deferred to stop_stream(), which WS invokes only after
@@ -3321,9 +3585,11 @@ static void la_packed_burst_work_handler(struct k_work *work)
 		}
 	} else if (!have_sink) {
 		k_mutex_lock(&la_mutex, K_FOREVER);
-		la_capture.state = status == LINKR_DEBUGGER_LA_RING_POLL_OK ?
-			LINKR_DEBUGGER_LA_STATE_DONE : LINKR_DEBUGGER_LA_STATE_ERROR;
-		la_cleanup_locked();
+		if (generation == la_generation) {
+			la_capture.state = status == LINKR_DEBUGGER_LA_RING_POLL_OK ?
+				LINKR_DEBUGGER_LA_STATE_DONE : LINKR_DEBUGGER_LA_STATE_ERROR;
+			la_cleanup_locked();
+		}
 		k_mutex_unlock(&la_mutex);
 	}
 }
@@ -3449,7 +3715,10 @@ static int la_packed_burst_configure_dma_locked(void)
 	la_packed_dma_a_config.head_block = &la_packed_dma_a_block;
 	la_packed_dma_a_config.user_data = (void *)(uintptr_t)la_generation;
 	la_packed_dma_a_config.dma_callback = la_packed_burst_dma_callback;
-	la_packed_dma_a_config.complete_callback_en = 1U;
+	/* The RP Pico driver maps this flag to IRQ_QUIET. Each single-block
+	 * lane needs its completion IRQ to schedule burst postprocessing.
+	 */
+	la_packed_dma_a_config.complete_callback_en = 0U;
 
 	if (la_packed_burst_plan_active.lane_count > 1U) {
 		la_packed_dma_b_block.source_address = (uint32_t)&pio->rxf[la_packed_sm_b];
@@ -3468,7 +3737,7 @@ static int la_packed_burst_configure_dma_locked(void)
 		la_packed_dma_b_config.head_block = &la_packed_dma_b_block;
 		la_packed_dma_b_config.user_data = (void *)(uintptr_t)la_generation;
 		la_packed_dma_b_config.dma_callback = la_packed_burst_dma_callback;
-		la_packed_dma_b_config.complete_callback_en = 1U;
+		la_packed_dma_b_config.complete_callback_en = 0U;
 	}
 
 	ret = dma_config(la_dma_dev, (uint32_t)la_packed_dma_a_channel,
@@ -3511,6 +3780,15 @@ static int la_packed_burst_configure_locked(
 
 	if (!device_is_ready(gpio_dev) || !device_is_ready(la_pio_dev) || !device_is_ready(la_dma_dev)) {
 		return -ENODEV;
+	}
+	ret = la_claim_burst_gpio_locked(plan);
+	if (ret < 0) {
+		return ret;
+	}
+	ret = la_pause_j4_serial_locked(
+		la_packed_burst_plan_claims_j4_uart(plan));
+	if (ret < 0) {
+		return ret;
 	}
 	pio = pio_rpi_pico_get_pio(la_pio_dev);
 	ret = pio_rpi_pico_allocate_sm(la_pio_dev, &la_packed_sm_a);
@@ -3583,6 +3861,9 @@ static int la_packed_burst_configure_locked(
 
 	for (uint8_t pin = plan->lanes[0].pin_base;
 	     pin < (uint8_t)(plan->lanes[0].pin_base + plan->lanes[0].pin_count); pin++) {
+		if (la_pin_is_pio_i2c_tap(pin)) {
+			continue;
+		}
 		ret = gpio_pin_configure(gpio_dev, pin, GPIO_INPUT);
 		if (ret < 0) {
 			return ret;
@@ -3594,6 +3875,9 @@ static int la_packed_burst_configure_locked(
 	if (plan->lane_count > 1U) {
 		for (uint8_t pin = plan->lanes[1].pin_base;
 		     pin < (uint8_t)(plan->lanes[1].pin_base + plan->lanes[1].pin_count); pin++) {
+			if (la_pin_is_pio_i2c_tap(pin)) {
+				continue;
+			}
 			ret = gpio_pin_configure(gpio_dev, pin, GPIO_INPUT);
 			if (ret < 0) {
 				return ret;
@@ -3672,6 +3956,15 @@ static int la_packed_ring_configure_locked(const struct linkr_debugger_la_config
 	if (!device_is_ready(gpio_dev) || !device_is_ready(la_pio_dev) || !device_is_ready(la_dma_dev)) {
 		return -ENODEV;
 	}
+	ret = la_claim_ring_gpio_locked(&la_stream_ring_plan);
+	if (ret < 0) {
+		return ret;
+	}
+	ret = la_pause_j4_serial_locked(
+		la_packed_ring_plan_claims_j4_uart(&la_stream_ring_plan));
+	if (ret < 0) {
+		return ret;
+	}
 	pio = pio_rpi_pico_get_pio(la_pio_dev);
 	ret = pio_rpi_pico_allocate_sm(la_pio_dev, &la_packed_sm_a);
 	if (ret < 0) {
@@ -3742,6 +4035,9 @@ static int la_packed_ring_configure_locked(const struct linkr_debugger_la_config
 		for (uint8_t pin = la_stream_ring_plan.lanes[lane].pin_base;
 		     pin < (uint8_t)(la_stream_ring_plan.lanes[lane].pin_base +
 		     la_stream_ring_plan.lanes[lane].pin_count); pin++) {
+			if (la_pin_is_pio_i2c_tap(pin)) {
+				continue;
+			}
 			ret = gpio_pin_configure(gpio_dev, pin, GPIO_INPUT);
 			if (ret < 0) {
 				return ret;
@@ -3827,9 +4123,62 @@ static struct k_mutex la_mutex;
 static struct linkr_debugger_la_capture la_capture;
 static bool la_initialized;
 static struct linkr_debugger_la_sample la_samples[LINKR_DEBUGGER_LA_MAX_EXPORTED_SAMPLES];
+static bool la_host_j4_mux_claimed;
+
+__attribute__((weak)) void linkr_debugger_logic_analyzer_host_j4_mux_event(
+	bool restored)
+{
+	ARG_UNUSED(restored);
+}
 
 static void la_cleanup_locked(void)
 {
+	if (la_host_j4_mux_claimed) {
+		linkr_debugger_logic_analyzer_host_j4_mux_event(true);
+		la_host_j4_mux_claimed = false;
+	}
+	la_resume_j4_serial_after_mux_restore_locked();
+	la_release_gpio_locked();
+}
+
+int linkr_debugger_logic_analyzer_host_j4_capture_prepare(
+	const struct linkr_debugger_la_config *config, bool fail_after_mux)
+{
+	struct linkr_debugger_la_packed_ring_plan plan;
+	bool claims_j4_uart;
+	int ret;
+
+	ret = linkr_debugger_logic_analyzer_packed_ring_plan(config, &plan);
+	if (ret < 0) {
+		return ret;
+	}
+	claims_j4_uart = la_packed_ring_plan_claims_j4_uart(&plan);
+	k_mutex_lock(&la_mutex, K_FOREVER);
+	ret = la_claim_ring_gpio_locked(&plan);
+	if (ret < 0) {
+		k_mutex_unlock(&la_mutex);
+		return ret;
+	}
+	ret = la_pause_j4_serial_locked(claims_j4_uart);
+	if (ret == 0 && claims_j4_uart) {
+		linkr_debugger_logic_analyzer_host_j4_mux_event(false);
+		la_host_j4_mux_claimed = true;
+	}
+	if (ret == 0 && fail_after_mux) {
+		ret = -EIO;
+	}
+	if (ret < 0) {
+		la_cleanup_locked();
+	}
+	k_mutex_unlock(&la_mutex);
+	return ret;
+}
+
+void linkr_debugger_logic_analyzer_host_j4_capture_cleanup(void)
+{
+	k_mutex_lock(&la_mutex, K_FOREVER);
+	la_cleanup_locked();
+	k_mutex_unlock(&la_mutex);
 }
 
 static void la_stream_teardown_locked(void)
@@ -4101,7 +4450,22 @@ int linkr_debugger_logic_analyzer_prepare_wide11_burst_start_sink(
 		la_packed_burst_hw_configured = true;
 		next.hardware_prepared = true;
 	}
+#else
+	if (next.sink_bound) {
+		ret = la_claim_burst_gpio_locked(&burst_plan);
+		if (ret < 0) {
+			k_mutex_unlock(&la_mutex);
+			return ret;
+		}
+	}
 #endif
+	if (!next.sink_bound) {
+		ret = la_claim_burst_gpio_locked(&burst_plan);
+		if (ret < 0) {
+			k_mutex_unlock(&la_mutex);
+			return ret;
+		}
+	}
 	if (next.plan.legacy_adapter ==
 	    LINKR_DEBUGGER_LA_LEGACY_ADAPTER_PACKED_BURST) {
 		next.hardware_prepared = true;
@@ -4120,6 +4484,7 @@ static int la_prepare_stream_common_locked(
 {
 	const struct linkr_debugger_la_config *config;
 	const struct linkr_debugger_la_stream_sink *sink;
+	uint32_t prepare_generation;
 	int ret;
 
 	if (prepare == NULL || (!prepare->sink_bound && callback == NULL)) {
@@ -4127,6 +4492,7 @@ static int la_prepare_stream_common_locked(
 	}
 
 	config = &prepare->config;
+	prepare_generation = prepare->generation;
 	sink = prepare->sink_bound ? &prepare->sink : NULL;
 	while (true) {
 		if (la_stream_active) {
@@ -4153,6 +4519,9 @@ static int la_prepare_stream_common_locked(
 		la_stream_ring_wait_idle_if_needed();
 		k_mutex_lock(&la_mutex, K_FOREVER);
 		la_stream_ring_start_waiter = false;
+		if (la_start_prepare_active.generation != prepare_generation) {
+			return -ESTALE;
+		}
 	}
 
 	la_stream_ring_consumer_set_priority(sink != NULL);
@@ -4290,12 +4659,25 @@ int linkr_debugger_logic_analyzer_prepare_stream_start_sink(
 #if defined(CONFIG_SOC_SERIES_RP2350) && !defined(LINKR_DEBUGGER_LA_HOST_TEST)
 	ret = la_prepare_stream_common_locked(&la_start_prepare_active, NULL, NULL);
 	if (ret < 0) {
-		la_start_prepare_clear_active_locked();
+		if (la_start_prepare_active.generation == next.generation) {
+			la_start_prepare_clear_active_locked();
+		}
 		k_mutex_unlock(&la_mutex);
 		return ret;
 	}
 	la_start_prepare_active.hardware_prepared = true;
 #else
+	struct linkr_debugger_la_packed_ring_plan plan;
+
+	ret = linkr_debugger_logic_analyzer_packed_ring_plan(config, &plan);
+	if (ret == 0) {
+		ret = la_claim_ring_gpio_locked(&plan);
+	}
+	if (ret < 0) {
+		la_start_prepare_clear_active_locked();
+		k_mutex_unlock(&la_mutex);
+		return ret;
+	}
 	la_start_prepare_active.hardware_prepared = true;
 #endif
 	la_start_prepare_copy_active_to_token_locked(prepare);
@@ -4326,6 +4708,8 @@ int linkr_debugger_logic_analyzer_start_prepare_cancel(
 			prepare->sink_bound = false;
 			prepare->hardware_prepared = false;
 		}
+		la_release_gpio_locked();
+		la_capture.state = LINKR_DEBUGGER_LA_STATE_IDLE;
 		prepare->state = LINKR_DEBUGGER_LA_START_PREPARE_CANCELLED;
 		la_start_prepare_clear_active_locked();
 	}
@@ -4388,10 +4772,12 @@ int linkr_debugger_logic_analyzer_start_prepare_go(
 			ret = -EPROTO;
 		} else {
 			if (!prepare->sink_bound) {
+				la_release_gpio_locked();
 				prepare->state = LINKR_DEBUGGER_LA_START_PREPARE_GO_FAILED;
 				la_start_prepare_clear_active_locked();
 				ret = -ENOTSUP;
 			} else if (!prepare->hardware_prepared) {
+				la_cleanup_locked();
 				prepare->state = LINKR_DEBUGGER_LA_START_PREPARE_GO_FAILED;
 				la_start_prepare_clear_active_locked();
 				ret = -EPROTO;
@@ -4543,9 +4929,10 @@ int linkr_debugger_logic_analyzer_arm(const struct linkr_debugger_la_config *con
 	}
 
 	k_mutex_lock(&la_mutex, K_FOREVER);
-	if (la_capture.state != LINKR_DEBUGGER_LA_STATE_IDLE &&
+	if (la_start_prepare_is_active() ||
+	    (la_capture.state != LINKR_DEBUGGER_LA_STATE_IDLE &&
 	    la_capture.state != LINKR_DEBUGGER_LA_STATE_DONE &&
-	    la_capture.state != LINKR_DEBUGGER_LA_STATE_ERROR) {
+	    la_capture.state != LINKR_DEBUGGER_LA_STATE_ERROR)) {
 		k_mutex_unlock(&la_mutex);
 		return -EBUSY;
 	}
@@ -4638,11 +5025,9 @@ int linkr_debugger_logic_analyzer_cancel(void)
 {
 #if defined(CONFIG_SOC_SERIES_RP2350) && !defined(LINKR_DEBUGGER_LA_HOST_TEST)
 	la_stream_stop_and_cleanup(LINKR_DEBUGGER_LA_STATE_IDLE);
-	k_mutex_lock(&la_mutex, K_FOREVER);
-	la_start_prepare_clear_active_locked();
-	k_mutex_unlock(&la_mutex);
 #else
 	k_mutex_lock(&la_mutex, K_FOREVER);
+	la_cleanup_locked();
 	la_start_prepare_clear_active_locked();
 	la_capture.state = LINKR_DEBUGGER_LA_STATE_IDLE;
 	la_capture.samples = NULL;
@@ -4655,6 +5040,8 @@ int linkr_debugger_logic_analyzer_cancel(void)
 
 static void la_pre_trigger_finalize_handler(struct k_work *work)
 {
+	uint32_t generation;
+
 	ARG_UNUSED(work);
 
 	k_mutex_lock(&la_mutex, K_FOREVER);
@@ -4684,13 +5071,16 @@ static void la_pre_trigger_finalize_handler(struct k_work *work)
 	la_capture.trigger_index = pre_count;
 
 	la_stream_request_inactive_locked();
+	generation = la_generation;
 	k_mutex_unlock(&la_mutex);
 
 	la_stream_ring_wait_idle_if_needed();
 
 	k_mutex_lock(&la_mutex, K_FOREVER);
-	la_cleanup_locked();
-	la_stream_clear_callback_locked();
+	if (generation == la_generation) {
+		la_cleanup_locked();
+		la_stream_clear_callback_locked();
+	}
 	k_mutex_unlock(&la_mutex);
 }
 
@@ -4758,7 +5148,7 @@ static int la_arm_pre_trigger_locked(const struct linkr_debugger_la_config *conf
 	int ret;
 
 	k_mutex_lock(&la_mutex, K_FOREVER);
-	if (la_pre_trigger_active) {
+	if (la_start_prepare_is_active() || la_pre_trigger_active) {
 		k_mutex_unlock(&la_mutex);
 		return -EBUSY;
 	}
@@ -6036,7 +6426,9 @@ static int la_start_stream_common(
 	la_start_prepare_active = next;
 	ret = la_prepare_stream_common_locked(&la_start_prepare_active, callback, user_data);
 	if (ret < 0) {
-		la_start_prepare_clear_active_locked();
+		if (la_start_prepare_active.generation == next.generation) {
+			la_start_prepare_clear_active_locked();
+		}
 		k_mutex_unlock(&la_mutex);
 		return ret;
 	}

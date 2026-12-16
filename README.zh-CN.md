@@ -6,9 +6,10 @@ RP2350 系列固件，用于 **Radxa Linkr Debugger** —— 一块 USB 控制�
 让 PC 侧 Agent/AI 可以直接操作目标板供电、刷机模式、TF/SD 路由、
 电流监测 ADC 和一组安全 GPIO。
 
-当前正式支持的硬件为 G3 / RP2350A。G2 / RP2040 已停止支持：
+当前 BSP 面向 [x1.2 / RP2354A](docs/reference/hardware-x1.2.md)，使用兼容的
+RP2350A 构建目标。G2 / RP2040 已停止支持：
 不再为其构建固件、发布产物、修复兼容性问题或执行硬件验证。
-RP2354 硬件需要完成专用 board 定义和 HIL 验证后才能声明支持。
+历史 HIL 证据不代表 x1.2 已完成验收。
 
 ![Radxa Linkr Debugger 宣传图](docs/assets/marketing/radxa-linkr-debugger-promo.png)
 
@@ -18,19 +19,26 @@ RP2354 硬件需要完成专用 board 定义和 HIL 验证后才能声明支持�
 | --- | --- |
 | USB 控制 | 复合 USB：NCM HTTP/WS + CDC ACM fallback |
 | 主机自动化 | Rust `linkr-host` 统一承载 Web/网关/Broker/MCP 与 UART 原始 RX 归档，另提供支持 JSON 输出的 Rust CLI/TUI |
-| Web UI | 仪表盘 http://172.29.203.1/ |
+| Web UI | 仪表盘地址为主机 NCM `/30` 中的板卡 `.1` 地址，每块板唯一 |
 | 逻辑分析仪 | PIO2+DMA，100 kHz–125 MHz，WebSocket/raw-TCP Sigrok，[共用 packed arena 与当前 WIDE11 捕获](docs/reference/logic-analyzer.md) |
 | 功率分析仪 | 触发式采集，环形缓冲，CSV/NDJSON 导出 |
-| 电源输出 | `12v_out`、`5v_out`、`20v_out`、`vdd_5v` |
-| ADC 监测 | `5v_out`、`12v_out`、`20v_out` 电流读数及 GP29/ADC3 电压遥测；详见 [docs/reference/adc-telemetry.md](docs/reference/adc-telemetry.md) |
-| 路由切换 | 固件上报的 TF/SD、USB hub mux、TF 写保护（`writable`/`protected`）、VIN（1.8V/3.3V） |
-| GPIO | `GP7`–`GP20`；`GP29` 仍保留在目录中，但在 `adc3` 拥有时仅可输入（见 [GP29 ownership](docs/reference/adc-telemetry.md#gp29-ownership)） |
+| 电源输出 | `12v_out`、`5v_out`、`20v_out`、`vdd_5v`、`5v_usb_hub`、`5v_otg` |
+| ADC 监测 | `5v_out`、`12v_out`、`20v_out`、`vdd_5v` 电流读数；ADC0 源侧 DC20V；ADC1-3 native pad 电压；详见 [docs/reference/adc-telemetry.md](docs/reference/adc-telemetry.md) |
+| 自动化任务 | 四个 task-v2 slot，exact source/IR、原子 mutation、NVS 占用显示与保存预留门禁；不可变 MASKROM/EDL 目录；见 [task API](docs/user/api.md#tasks-firmware-catalog-and-task-v2-storage) |
+| 路由切换 | 固件上报的 TF/SD 路由与 TF 写保护（`writable`/`protected`） |
+| GPIO | `GP5`–`GP9`、`GP12`–`GP16`；`GP29` 仍保留在目录中，但在 `adc3` 拥有时仅可输入（见 [GP29 ownership](docs/reference/adc-telemetry.md#gp29-ownership)） |
 | OTA 更新 | MCUboot 无签名 OTA |
 | 看门狗 | 自主恢复至 BOOTSEL |
-| 持久化配置 | [一份由固件持有的显式快照](docs/reference/persistent-configuration.md)；安全值在启动时恢复，危险值需要确认，清除快照不会改变实时硬件 |
+| 持久化配置 | [一份由固件持有的显式快照](docs/reference/persistent-configuration.md)；启动时全量恢复 v1，危险值在 Save 时需要确认，清除快照不会改变实时硬件 |
 | 强制门户 | DHCP option 114/HTTP 自动打开 Web UI |
 
-WIDE11 使用 144184 B 硬件切片和 30720 B WS 遥测环，共享 148856 B 总后备分配。当前严格 10/10 连续流工作点为：FAST8 静态 2.600 MHz、GP16 活动输入 WS 1.200 MHz / TCP 1.375 MHz；WIDE11 静态 WS 1.050 MHz / TCP 1.175 MHz、GP16 活动输入 WS 850 kHz / TCP 950 kHz。这些是传输工作点，不是 125 MHz 连续流声明。
+`vdd_5v` 是独立电源输出，不与 switch 路由耦合。`5v_usb_hub` 是 `vdd_5v` 的子轨，
+由 GPIO24 控制，没有 INA226 监测通道。`5v_otg` 是 GPIO23/Q10 控制的 J3 双向
+VBUS 子轨，同样没有 INA/ADC，并存在体二极管回灌。Task-v2 store 使用固件持有的
+Settings NVS 分区（当前镜像 128 KiB）和四个 slot，不读取已移除的
+`linkr/task/tasks` blob。
+
+WIDE11 使用 144184 B 硬件切片和 43008 B WS 遥测环，共享 144184 B 总后备分配。历史严格 10/10 连续流工作点为：FAST8 静态 2.600 MHz、GP16 活动输入 WS 1.200 MHz / TCP 1.375 MHz；WIDE11 静态 WS 1.050 MHz / TCP 1.175 MHz、GP16 活动输入 WS 850 kHz / TCP 950 kHz。这些是传输工作点，不是 125 MHz 连续流声明，也不代表 x1.2 重新验收。
 
 ADC3 契约、wire shape 和 GP29 所有权规则见
 [docs/reference/adc-telemetry.md](docs/reference/adc-telemetry.md)；[2026-07-31 ADC3 telemetry HIL 报告](docs/testing/results/2026-07-31-adc3-telemetry-hil.md)
@@ -44,6 +52,9 @@ ADC3 契约、wire shape 和 GP29 所有权规则见
 
 本地验证不等于真实硬件 HIL。2026-08-05 真实硬件 HIL 通过 v1 save-and-apply flow；见[日期 v1-save HIL 报告](docs/testing/results/2026-08-05-persistent-config-v1-save-hil.md)。历史 2026-07-30 真实硬件 HIL 六个 runner flow 全部通过；见[历史六 flow 报告](docs/testing/results/2026-07-30-persistent-config-hil.md)。未来本地测试仍不能替代板级 HIL。
 
+当前目录为 19 项（6 路 power、2 个 switch、11 个 GPIO），快照最大 88 字节；
+重放在 `5v_usb_hub` 后包含 `5v_otg`，Settings 使用 32 个 NVS sectors。
+
 ### 固定契约摘要
 
 | Contract ID | Frozen literal |
@@ -52,7 +63,7 @@ ADC3 契约、wire shape 和 GP29 所有权规则见
 | `snapshot` | `linkr/config/snapshot;v1;one` |
 | `explicit-save` | `ordinary-setters-volatile;explicit-save-only` |
 | `boot-restore` | `defaults-first;v1-full-restore` |
-| `header` | `12B-header;byte4-version=1;byte7-zero;max-104B` |
+| `header` | `12B-header;byte4-version=1;byte7-zero;max-88B` |
 | `firmware-confirmation` | `firmware-owned-confirmation;save-time-only` |
 | `save` | `persists-and-applies;failed-retry-via-resave` |
 | `clear` | `settings_delete;hardware-unchanged` |
@@ -66,7 +77,7 @@ ADC3 契约、wire shape 和 GP29 所有权规则见
 1. [安装 CLI](docs/user/install.zh-CN.md)
 2. 通过 USB 连接调试板
 3. 运行 `radxa-linkr-debuggerctl doctor`
-4. 打开 http://172.29.203.1/ 访问 Web UI
+4. 打开主机 NCM `/30` 中的板卡 `.1` 地址访问 Web UI
 
 ```sh
 radxa-linkr-debuggerctl --version

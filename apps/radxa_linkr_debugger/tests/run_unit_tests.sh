@@ -54,15 +54,53 @@ cat > "${HOST_STUB_DIR}/zephyr/version.h" <<'EOF'
 
 #endif
 EOF
+mkdir -p "${HOST_STUB_DIR}/zephyr/drivers"
+cat > "${HOST_STUB_DIR}/zephyr/drivers/sensor.h" <<'EOF'
+#ifndef LINKR_DEBUGGER_UNIT_SENSOR_H_
+#define LINKR_DEBUGGER_UNIT_SENSOR_H_
+
+#include <stdint.h>
+
+struct sensor_value {
+	int32_t val1;
+	int32_t val2;
+};
+
+#endif
+EOF
 
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-DCONFIG_SOC_SERIES_RP2350 \
+	-I"${HOST_STUB_DIR}" \
 	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/linkr_debugger_board_model_fixture.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_model.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_model.c" \
 	-o "${OUT}/linkr_debugger_model_rp2350_test"
 
 "${OUT}/linkr_debugger_model_rp2350_test"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_serial_model.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_serial_model.c" \
+	-o "${OUT}/linkr_debugger_serial_model_test"
+
+"${OUT}/linkr_debugger_serial_model_test"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
+	-DLINKR_DEBUGGER_SERIAL_HOST_TEST \
+	-pthread \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/serial_runtime_stubs" \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_serial_model.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_serial.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_serial_runtime.c" \
+	-o "${OUT}/linkr_debugger_serial_runtime_test"
+
+"${OUT}/linkr_debugger_serial_runtime_test"
 
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-DLINKR_DEBUGGER_CONFIG_CODEC_HOST_TEST \
@@ -184,6 +222,15 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 "${OUT}/linkr_debugger_config_shell_test"
 
 ${CC} -std=c11 -Wall -Wextra -Werror \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/pd_shell_stubs" \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_pd_shell.c" \
+	-o "${OUT}/linkr_debugger_pd_shell_test"
+
+"${OUT}/linkr_debugger_pd_shell_test"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
 	-DLINKR_DEBUGGER_OTA_HOST_TEST \
 	-DLINKR_DEBUGGER_OTA_FULL_HOST_TEST \
 	-DLINKR_DEBUGGER_FLASH_ARBITER_HOST_TEST \
@@ -214,6 +261,53 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 	-o "${OUT}/linkr_debugger_http_body_test"
 
 "${OUT}/linkr_debugger_http_body_test"
+
+HTTP_NET_STUB_DIR="${HOST_STUB_DIR}/http_net"
+mkdir -p \
+	"${HTTP_NET_STUB_DIR}/zephyr/data" \
+	"${HTTP_NET_STUB_DIR}/zephyr/logging" \
+	"${HTTP_NET_STUB_DIR}/zephyr/net/http" \
+	"${HTTP_NET_STUB_DIR}/zephyr/sys"
+for stub in \
+	zephyr/data/json.h \
+	zephyr/kernel.h \
+	zephyr/logging/log.h \
+	zephyr/net/http/service.h \
+	zephyr/net/http/parser.h \
+	zephyr/net/http/server.h \
+	zephyr/net/http/status.h \
+	zephyr/sys/printk.h
+do
+	: > "${HTTP_NET_STUB_DIR}/${stub}"
+done
+for asset in \
+	linkr_debugger_web_index.html.gz.inc \
+	linkr_debugger_web_app.css.gz.inc \
+	linkr_debugger_web_app.js.gz.inc \
+	linkr_debugger_web_logic_decoder.js.gz.inc \
+	linkr_debugger_web_logic_decoder_bg.wasm.gz.inc \
+	linkr_debugger_web_linkr_mark.svg.gz.inc \
+	linkr_debugger_web_linkr_logo.svg.gz.inc \
+	linkr_debugger_web_robots.txt.gz.inc
+do
+	printf '%s\n' '0x00' > "${HTTP_NET_STUB_DIR}/${asset}"
+done
+
+${CC} -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror \
+	-Wno-unused-function -Wno-unused-variable -Wno-unused-parameter \
+	-ffunction-sections -fdata-sections \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${HTTP_NET_STUB_DIR}" \
+	-I"${ROOT}/apps/radxa_linkr_debugger/tests/model_host" \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_http_net.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_gpio_error.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_http_body.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_cursor.c" \
+	-Wl,--gc-sections \
+	-o "${OUT}/linkr_debugger_http_net_test"
+
+"${OUT}/linkr_debugger_http_net_test"
 
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -255,6 +349,10 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 	-fsanitize=address,undefined -fno-omit-frame-pointer \
 	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_capture_gpio_guard.c" \
+	-DLINKR_DEBUGGER_LA_HOST_TEST -DLINKR_DEBUGGER_CONTROL_GPIO_HOST_TEST \
+	-DCONFIG_SOC_SERIES_RP2350 \
+	-I"${ROOT}/apps/radxa_linkr_debugger/tests/model_host" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_logic_analyzer.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_capture_gpio_guard.c" \
 	-o "${OUT}/linkr_debugger_capture_gpio_guard_test"
 
@@ -263,12 +361,36 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
 	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_ws_sampler_sync.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_gpio_error.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_cursor.c" \
 	-o "${OUT}/linkr_debugger_ws_sampler_sync_test"
 
 "${OUT}/linkr_debugger_ws_sampler_sync_test"
 
+${CC} -std=c11 -Wall -Wextra -Werror -Wno-unused-function \
+	-pthread \
+	-DLINKR_DEBUGGER_CAPTURE_ARENA_HOST_TEST \
+	-DLINKR_DEBUGGER_CAPTURE_ARBITER_HOST_TEST \
+	-DLINKR_DEBUGGER_LA_HOST_TEST \
+	-DLINKR_DEBUGGER_SIGROK_LINKR_HOST_TEST \
+	-DCONFIG_SOC_SERIES_RP2350 \
+	-ffunction-sections -fdata-sections \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_capture_arena.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_capture_arbiter.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_logic_analyzer.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_sigrok_linkr.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_ws_slot_pool.c" \
+	-Wl,--gc-sections \
+	-o "${OUT}/linkr_debugger_ws_slot_pool_test"
+
+"${OUT}/linkr_debugger_ws_slot_pool_test"
+
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-DLINKR_DEBUGGER_TASK_HOST_TEST \
+	-DLINKR_DEBUGGER_CAPTURE_ARBITER_HOST_TEST \
+	-DLINKR_DEBUGGER_FLASH_ARBITER_HOST_TEST \
 	-pthread \
 	-fsanitize=address,undefined -fno-omit-frame-pointer \
 	-I"${HOST_STUB_DIR}" \
@@ -277,7 +399,12 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_value.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_parse.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_blob.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_catalog.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_sha256.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_mutation.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_capture_arbiter.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_flash_arbiter.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_task.c" \
 	-o "${OUT}/linkr_debugger_task_test"
 
@@ -295,11 +422,11 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 
 "${OUT}/linkr_debugger_task_blob_test"
 
-${CC} -std=c11 -Wall -Wextra -Werror \
+${CC} -std=c11 -O2 -Wall -Wextra -Werror \
 	-Wframe-larger-than=256 \
 	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
-	-fsyntax-only \
-	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_value.c"
+	-c "${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_value.c" \
+	-o "${OUT}/stack_json_value.o"
 
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -321,15 +448,33 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 
 "${OUT}/linkr_debugger_http_task_response_test"
 
-${CC} -std=c11 -Wall -Wextra -Werror \
+${CC} -std=c11 -O2 -Wall -Wextra -Werror \
 	-Wframe-larger-than=1024 \
 	-DLINKR_DEBUGGER_TASK_HOST_TEST \
 	-DLINKR_DEBUGGER_TASK_HTTP_HOST_TEST=1 \
 	-include "${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_task_http_stubs.h" \
 	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
-	-fsyntax-only \
-	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_catalog.c" \
-	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_http.c"
+	-c "${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_http.c" \
+	-o "${OUT}/stack_task_http.o"
+
+${CC} -std=c11 -O2 -Wall -Wextra -Werror \
+	-Wframe-larger-than=1024 \
+	-DLINKR_DEBUGGER_TASK_HOST_TEST \
+	-DLINKR_DEBUGGER_CAPTURE_ARBITER_HOST_TEST \
+	-DLINKR_DEBUGGER_FLASH_ARBITER_HOST_TEST \
+	-I"${HOST_STUB_DIR}" \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	-c "${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task.c" \
+	-o "${OUT}/stack_task.o"
+
+${CC} -std=c11 -O2 -Wall -Wextra -Werror \
+	-Wframe-larger-than=512 \
+	-DLINKR_DEBUGGER_TASK_HOST_TEST \
+	-DLINKR_DEBUGGER_CAPTURE_ARBITER_HOST_TEST \
+	-DLINKR_DEBUGGER_FLASH_ARBITER_HOST_TEST \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	-c "${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_mutation.c" \
+	-o "${OUT}/stack_task_mutation.o"
 
 ${CC} -std=c11 -Wall -Wextra -Werror \
 	-DLINKR_DEBUGGER_TASK_HOST_TEST \
@@ -344,6 +489,7 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_value.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_parse.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_blob.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_sha256.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_mutation.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_http_task_response.c" \
@@ -365,6 +511,8 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_json_value.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_parse.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_blob.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_catalog.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_sha256.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_task_mutation.c" \
 	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_capture_arbiter.c" \
@@ -420,3 +568,56 @@ ${CC} -std=c11 -Wall -Wextra -Werror \
 "${OUT}/linkr_debugger_sigrok_linkr_test"
 
 python3 "${ROOT}/apps/radxa_linkr_debugger/tests/test_logic_analyzer_hil_perf.py"
+
+python3 "${ROOT}/apps/radxa_linkr_debugger/tests/test_i2c_pio_timing.py"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
+	-DLINKR_DEBUGGER_NET_SETTINGS_HOST_TEST=1 \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_net_settings.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_net_settings.c" \
+	-o "${OUT}/linkr_debugger_net_settings_test"
+
+"${OUT}/linkr_debugger_net_settings_test"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
+	-DLINKR_DEBUGGER_NET_SETTINGS_HOST_TEST=1 \
+	-ffunction-sections -fdata-sections \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_net_settings.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_webusb_url.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_webusb_url.c" \
+	-Wl,--gc-sections \
+	-o "${OUT}/linkr_debugger_webusb_url_test"
+
+"${OUT}/linkr_debugger_webusb_url_test"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/pd_stubs" \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_pd.c" \
+	-o "${OUT}/linkr_debugger_pd_test"
+
+"${OUT}/linkr_debugger_pd_test"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
+	-DLINKR_DEBUGGER_BOOTSEL_BUTTON_HOST_TEST=1 \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/src/linkr_debugger_bootsel_button.c" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_bootsel_button.c" \
+	-o "${OUT}/linkr_debugger_bootsel_button_test"
+
+"${OUT}/linkr_debugger_bootsel_button_test"
+
+${CC} -std=c11 -Wall -Wextra -Werror \
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-I"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/reboot_stubs" \
+	-I"${ROOT}/apps/radxa_linkr_debugger/src" \
+	"${ROOT}/apps/radxa_linkr_debugger/tests/model_host/test_linkr_debugger_reboot.c" \
+	-o "${OUT}/linkr_debugger_reboot_test"
+
+"${OUT}/linkr_debugger_reboot_test"

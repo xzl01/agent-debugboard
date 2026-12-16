@@ -1,17 +1,27 @@
+use super::board_io::PdWorker;
 use super::config_io::ConfigWorker;
 use super::config_state::SavedConfigState;
 use super::confirm::HardwareConfirmation;
 use super::controls::control_items;
 use super::gpio_io::{GpioJob, GpioWorker};
-use super::gpio_layout::TuiGpioLayout;
+use super::gpio_layout::{TuiGpioLayout, TuiGpioLayoutGroup};
 use super::hit::HitMap;
 use super::pages::ActivePage;
 use super::{TuiActionMsg, TUI_HISTORY_LIMIT};
-use crate::adc::AdcReading;
+use crate::adc::{AdcKind, AdcReading};
+use crate::client::BoardTarget;
 use crate::monitoring::BoardMonitoring;
-use crate::ws_status::WsStatusSnapshot;
+use crate::ws_status::{TuiPdStatus, TuiStatusAdcChannel, WsStatusSnapshot};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+pub(super) const REBOOT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RebootReconnect {
+    pub(super) accepted_at: Instant,
+    pub(super) deadline: Instant,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct TuiSwitchState {
@@ -26,12 +36,14 @@ pub(super) struct TuiSwitchState {
 
 pub struct TuiModel {
     pub base_url: String,
+    pub(super) local_ip: Option<std::net::Ipv4Addr>,
     pub timeout: Duration,
     pub width: usize,
     pub height: usize,
     pub paused: bool,
     pub err: Option<String>,
     pub last_http_poll: Option<Instant>,
+    pub(super) reboot_reconnect: Option<RebootReconnect>,
     pub status: String,
     pub history: std::collections::HashMap<String, Vec<i32>>,
     pub latest: std::collections::HashMap<String, AdcReading>,
@@ -41,7 +53,10 @@ pub struct TuiModel {
     pub config_scroll: usize,
     pub status_scroll: usize,
     pub(super) power_names: Vec<String>,
+    status_snapshot_received: bool,
     pub power_states: std::collections::HashMap<String, bool>,
+    pub pd: Option<TuiPdStatus>,
+    pub(super) pd_worker: PdWorker,
     pub(super) switches: BTreeMap<String, TuiSwitchState>,
     pub(super) hardware_confirm: Option<HardwareConfirmation>,
     pub(super) hit_map: HitMap,
@@ -50,6 +65,7 @@ pub struct TuiModel {
     pub gpio_levels: std::collections::HashMap<String, bool>,
     pub gpio_is_input: std::collections::HashMap<String, bool>,
     pub(super) gpio_layouts: std::collections::HashMap<String, TuiGpioLayout>,
+    pub(super) gpio_layout_groups: std::collections::HashMap<String, TuiGpioLayoutGroup>,
     pub monitoring: BoardMonitoring,
     pub(super) saved_config: SavedConfigState,
     pub(super) config_worker: ConfigWorker,
@@ -59,18 +75,22 @@ pub struct TuiModel {
     pub(super) gpio_poll_defer_until: Option<Instant>,
     pub closed: bool,
     pub channel_ids: Vec<String>,
+    pub voltage_channel_ids: Vec<String>,
+    pub(super) adc_channel_metadata: std::collections::HashMap<String, TuiStatusAdcChannel>,
 }
 
 impl TuiModel {
     pub(super) fn new(base_url: String, timeout: Duration) -> Self {
         Self {
             base_url: base_url.clone(),
+            local_ip: None,
             timeout,
             width: 0,
             height: 0,
             paused: false,
             err: None,
             last_http_poll: None,
+            reboot_reconnect: None,
             status: "HTTP mode".to_string(),
             history: std::collections::HashMap::new(),
             latest: std::collections::HashMap::new(),
@@ -80,7 +100,10 @@ impl TuiModel {
             config_scroll: 0,
             status_scroll: 0,
             power_names: Vec::new(),
+            status_snapshot_received: false,
             power_states: std::collections::HashMap::new(),
+            pd: None,
+            pd_worker: PdWorker::default(),
             switches: BTreeMap::new(),
             hardware_confirm: None,
             hit_map: HitMap::default(),
@@ -89,6 +112,7 @@ impl TuiModel {
             gpio_levels: std::collections::HashMap::new(),
             gpio_is_input: std::collections::HashMap::new(),
             gpio_layouts: std::collections::HashMap::new(),
+            gpio_layout_groups: std::collections::HashMap::new(),
             monitoring: BoardMonitoring::default(),
             saved_config: SavedConfigState::default(),
             config_worker: ConfigWorker::new(),
@@ -97,16 +121,24 @@ impl TuiModel {
             gpio_gesture: super::gpio_gesture::GpioGesture::default(),
             gpio_poll_defer_until: None,
             closed: false,
-            channel_ids: vec![
-                "5v_out".to_string(),
-                "12v_out".to_string(),
-                "20v_out".to_string(),
-            ],
+            channel_ids: Vec::new(),
+            voltage_channel_ids: Vec::new(),
+            adc_channel_metadata: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(super) fn target(&self) -> BoardTarget {
+        BoardTarget {
+            base_url: self.base_url.clone(),
+            local_ip: self.local_ip,
         }
     }
 
     pub(super) fn apply_status_snapshot(&mut self, snapshot: WsStatusSnapshot) -> bool {
-        let selected = control_items(self).get(self.control_idx).cloned();
+        let selected = self
+            .status_snapshot_received
+            .then(|| control_items(self).get(self.control_idx).cloned())
+            .flatten();
         let config_changed = self.saved_config.observe_summary(snapshot.config);
         self.power_names.clear();
         self.power_states.clear();
@@ -117,6 +149,24 @@ impl TuiModel {
                 output.value != 0 || output.state == "on",
             );
         }
+        self.apply_pd_status(snapshot.pd);
+        self.channel_ids = snapshot
+            .adc_channels
+            .iter()
+            .filter(|channel| channel.sensor_channel == "current")
+            .map(|channel| channel.name.clone())
+            .collect();
+        self.voltage_channel_ids = snapshot
+            .adc_channels
+            .iter()
+            .filter(|channel| channel.sensor_channel == "voltage")
+            .map(|channel| channel.name.clone())
+            .collect();
+        self.adc_channel_metadata = snapshot
+            .adc_channels
+            .into_iter()
+            .map(|channel| (channel.name.clone(), channel))
+            .collect();
         let now = Instant::now();
         let mut switches = BTreeMap::new();
         for (name, info) in snapshot.switches {
@@ -178,6 +228,19 @@ impl TuiModel {
         self.gpio_levels.clear();
         self.gpio_is_input.clear();
         self.gpio_layouts.clear();
+        self.gpio_layout_groups = snapshot
+            .gpio_layout_groups
+            .into_iter()
+            .map(|group| {
+                (
+                    group.name,
+                    TuiGpioLayoutGroup {
+                        edge: group.edge,
+                        order: group.order,
+                    },
+                )
+            })
+            .collect();
         for gpio in &snapshot.gpios {
             self.gpio_notes.insert(gpio.name.clone(), gpio.note.clone());
             self.gpio_levels
@@ -200,27 +263,40 @@ impl TuiModel {
         self.control_idx = selected
             .and_then(|selected| items.iter().position(|item| item == &selected))
             .unwrap_or_else(|| self.control_idx.min(items.len().saturating_sub(1)));
+        self.status_snapshot_received = true;
         config_changed
     }
 
     pub(super) fn apply_adc_response(&mut self, readings: Vec<AdcReading>) {
         for reading in readings {
-            if reading.kind != crate::adc::AdcKind::Current {
-                continue;
-            }
-            if let Some(power_enabled) = reading.power_enabled {
-                self.power_states
-                    .insert(reading.name.clone(), power_enabled);
-            }
-            let ma = current_milliamp_estimate(&reading);
-            let series = self.history.entry(reading.name.clone()).or_default();
-            series.push(ma);
-            if series.len() > TUI_HISTORY_LIMIT {
-                let drain = series.len() - TUI_HISTORY_LIMIT;
-                series.drain(0..drain);
+            if reading.kind == AdcKind::Current {
+                if let Some(power_enabled) = reading.power_enabled {
+                    self.power_states
+                        .insert(reading.name.clone(), power_enabled);
+                }
+                let ma = current_milliamp_estimate(&reading);
+                let series = self.history.entry(reading.name.clone()).or_default();
+                series.push(ma);
+                if series.len() > TUI_HISTORY_LIMIT {
+                    let drain = series.len() - TUI_HISTORY_LIMIT;
+                    series.drain(0..drain);
+                }
             }
             self.latest.insert(reading.name.clone(), reading);
         }
+    }
+
+    pub(super) fn apply_pd_status(&mut self, mut pd: Option<TuiPdStatus>) {
+        if !pd.as_ref().is_some_and(|pd| pd.available && pd.pd) {
+            self.pd_worker.reset();
+            if let Some(pd) = pd.as_mut() {
+                pd.capabilities_valid = false;
+                pd.fixed_profiles.clear();
+                pd.pps_ranges.clear();
+                pd.avs_ranges.clear();
+            }
+        }
+        self.pd = pd;
     }
 
     pub(super) fn apply_action_msg(&mut self, msg: TuiActionMsg) {
@@ -230,6 +306,18 @@ impl TuiModel {
         } else {
             self.status = msg.status;
         }
+    }
+
+    pub(super) fn begin_reboot_reconnect(&mut self, accepted_at: Instant) {
+        self.last_http_poll = Some(accepted_at);
+        self.reboot_reconnect = Some(RebootReconnect {
+            accepted_at,
+            deadline: accepted_at + REBOOT_RECONNECT_TIMEOUT,
+        });
+    }
+
+    pub(super) fn clear_reboot_reconnect(&mut self) {
+        self.reboot_reconnect = None;
     }
 }
 

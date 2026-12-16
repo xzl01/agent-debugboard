@@ -2,9 +2,12 @@
 
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync } from "react-dom";
 import App from "../App";
 import type { AutomationTaskControl } from "@/lib/automationTask";
+import type { GpioPhysicalLayout, SafeGpio } from "@/lib/types";
+import { physicalLayoutFixture } from "@/lib/gpioPhysicalLayout.testFixtures";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -32,8 +35,18 @@ const boardMocks = vi.hoisted(() => ({
   setSwitch: vi.fn((_name: string, _route: string) => Promise.resolve()),
   setPower: vi.fn((_name: string, _on: boolean) => Promise.resolve()),
   refresh: vi.fn(() => Promise.resolve()),
+  rebootBoard: vi.fn(() => Promise.resolve()),
+  rebootTransport: vi.fn(() => Promise.resolve()),
+  useRealReboot: false,
+  uptimeMs: null as number | null,
+  enterBootloader: vi.fn(() => Promise.resolve()),
+  restarting: false,
+  restartTimedOut: false,
   connected: true,
+  powerStateStale: false,
+  powerUpdatedAt: Date.now(),
   lastVerifiedAt: null as number | null,
+  physicalFixture: null as { layout: GpioPhysicalLayout; gpios: SafeGpio[] } | null,
   config: null as null | {
     readonly available: boolean;
     readonly reason: string;
@@ -64,21 +77,44 @@ const automationMocks = vi.hoisted(() => ({
   lastAcquire: null as boolean | null,
 }));
 
-vi.mock("@/hooks/useBoard", () => ({
-  useBoard: () => ({
+const headerMocks = vi.hoisted(() => ({
+  latest: null as null | {
+    onSetVdd5v: (on: boolean) => Promise<void>;
+    powerDisabled: boolean;
+    powerStale: boolean;
+    powerUpdatedAt: number | null;
+    powerBusy: boolean;
+  },
+}));
+
+vi.mock("@/hooks/useBoard", async () => {
+  const { useBoardReboot } = await import("@/hooks/useBoardReboot");
+  const { layoutForTestGpios } = await import("@/lib/gpioPhysicalLayout.testFixtures");
+  return { useBoard: () => {
+    const reboot = useBoardReboot(boardMocks.connected, boardMocks.uptimeMs);
+    return {
     connected: boardMocks.connected,
+    powerStateStale: boardMocks.powerStateStale,
+    powerUpdatedAt: boardMocks.powerUpdatedAt,
+    restarting: boardMocks.useRealReboot ? reboot.restarting : boardMocks.restarting,
+    restartTimedOut: boardMocks.useRealReboot ? reboot.restartTimedOut : boardMocks.restartTimedOut,
+    rebootBoard: boardMocks.useRealReboot ? reboot.rebootBoard : boardMocks.rebootBoard,
     lastVerifiedAt: boardMocks.lastVerifiedAt,
     loading: false,
     hasData: true,
     error: null,
     auto: true,
     live: true,
+    gpioPhysicalLayout: boardMocks.physicalFixture?.layout ?? layoutForTestGpios([{ name: "GP10", pin: 10, note: "", value: 1, direction: "output" }]),
+    gpioLayoutError: null,
+    gpioLayoutLoading: false,
     snapshot: {
       config: boardMocks.config ?? undefined,
       powerOutputs: boardMocks.powerOutputs,
       adc: [],
-      gpios: [{ name: "GP10", pin: 10, note: "", value: 1, direction: "output" }],
-      switches: { vin: { route: "3.3v" } },
+      gpios: boardMocks.physicalFixture?.gpios ?? [{ name: "GP10", pin: 10, note: "", value: 1, direction: "output" }],
+      gpioLayoutGroups: [{ name: "PORT", edge: "right", order: 0 }],
+      switches: {},
     },
     captureState: "idle",
     captureProgress: null,
@@ -94,28 +130,40 @@ vi.mock("@/hooks/useBoard", () => ({
     clearCaptures: vi.fn(),
     setSwitch: boardMocks.setSwitch,
     setGpio: vi.fn(),
-    enterBootloader: vi.fn(),
-  }),
-}));
+    enterBootloader: boardMocks.enterBootloader,
+    };
+  } };
+});
 
 vi.mock("@/hooks/usePersistentConfig", () => ({
   usePersistentConfig: () => persistentMocks.state,
 }));
 
-vi.mock("@/lib/api", () => ({}));
+vi.mock("@/lib/api", () => ({ rebootBoard: boardMocks.rebootTransport }));
 vi.mock("@/lib/i18n", () => ({
   useI18n: () => ({
     t: (key: string) => key,
   }),
 }));
 
-vi.mock("./StatusBar", () => ({ StatusBar: () => null }));
-vi.mock("./PowerCard", () => ({ PowerCard: () => null }));
+vi.mock("./StatusBar", () => ({
+  StatusBar: (props: NonNullable<typeof headerMocks.latest>) => {
+    headerMocks.latest = props;
+    return null;
+  },
+}));
+vi.mock("./PowerSparkline", () => ({ MeasurementSparkline: () => null }));
 vi.mock("./SwitchCard", () => ({ SwitchCard: () => null }));
 vi.mock("./BootCard", () => ({ BootCard: () => null }));
+vi.mock("./NetworkCard", () => ({ NetworkCard: () => null }));
 vi.mock("./GpioCard", () => ({
-  GpioCard: ({ workspaceTabs }: { readonly workspaceTabs?: ReactNode }) => (
-    <div data-testid="gpio-card">{workspaceTabs}</div>
+  GpioCard: ({ workspaceTabs, physicalLayout, gpios }: {
+    readonly workspaceTabs?: ReactNode;
+    readonly physicalLayout?: GpioPhysicalLayout | null;
+    readonly gpios: readonly SafeGpio[];
+  }) => (
+    <div data-testid="gpio-card" data-layout-groups={physicalLayout?.groups.map((group) => group.name).join(",")}
+      data-live-count={gpios.length} data-control-count={physicalLayout?.groups.flatMap((group) => group.cells).filter((cell) => cell.controllable).length}>{workspaceTabs}</div>
   ),
 }));
 vi.mock("./WatchdogCard", () => ({ WatchdogCard: () => <div data-testid="watchdog-card" /> }));
@@ -157,28 +205,23 @@ vi.mock("./OtaCard", () => ({ OtaCard: () => null }));
 vi.mock("./PersistentConfigCard", () => ({ PersistentConfigCard: () => null }));
 
 type SerialCardMockProps = {
-  readonly vinRoute?: string;
-  readonly onSetVin: (route: "1.8v" | "3.3v") => Promise<void>;
   readonly workspaceTabs?: ReactNode;
-  readonly onConnectionChange?: (connections: { uart0: boolean; uart1: boolean }) => void;
+  readonly onConnectionChange?: (connections: { j4: boolean; state: "ready" }) => void;
 };
 
 vi.mock("./SerialCard", async () => {
   const { forwardRef, useEffect } = await import("react");
   return {
     SerialCard: forwardRef<unknown, SerialCardMockProps>(function SerialCardMock(
-      { vinRoute, onSetVin, workspaceTabs, onConnectionChange },
+      { workspaceTabs, onConnectionChange },
       _ref
     ) {
       useEffect(() => {
-        onConnectionChange?.({ uart0: true, uart1: false });
+        onConnectionChange?.({ j4: true, state: "ready" });
       }, [onConnectionChange]);
       return (
-        <div data-testid="serial-card" data-vin-route={vinRoute}>
+        <div data-testid="serial-card">
           {workspaceTabs}
-          <button type="button" data-testid="set-vin" onClick={() => void onSetVin("1.8v")}>
-            set-vin
-          </button>
         </div>
       );
     }),
@@ -193,12 +236,13 @@ vi.mock("./PowerAnalysisWorkspace", () => ({
 
 type LogicAnalyzerMockProps = {
   readonly boardGpios?: readonly { readonly name: string }[];
+  readonly physicalLayout?: GpioPhysicalLayout | null;
   readonly workspaceTabs?: ReactNode;
 };
 
 vi.mock("./LogicAnalyzerCard", () => ({
-  LogicAnalyzerCard: ({ boardGpios, workspaceTabs }: LogicAnalyzerMockProps) => (
-    <div data-testid="logic-analyzer">
+  LogicAnalyzerCard: ({ boardGpios, physicalLayout, workspaceTabs }: LogicAnalyzerMockProps) => (
+    <div data-testid="logic-analyzer" data-layout-groups={physicalLayout?.groups.map((group) => group.name).join(",")}>
       {workspaceTabs}
       {boardGpios?.map((gpio) => gpio.name).join(",")}
     </div>
@@ -207,6 +251,7 @@ vi.mock("./LogicAnalyzerCard", () => ({
 
 type AppView = {
   readonly host: HTMLDivElement;
+  readonly rerender: () => void;
   readonly close: () => void;
 };
 
@@ -219,6 +264,7 @@ function mountApp(): AppView {
   act(() => root.render(<App />));
   currentView = {
     host,
+    rerender: () => act(() => root.render(<App />)),
     close: () => act(() => {
       root.unmount();
       host.remove();
@@ -249,6 +295,10 @@ function press(element: HTMLElement, key: string): void {
   });
 }
 
+beforeEach(() => {
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+});
+
 afterEach(() => {
   currentView?.close();
   currentView = null;
@@ -256,8 +306,17 @@ afterEach(() => {
   boardMocks.setPower.mockReset();
   boardMocks.setPower.mockImplementation((_name: string, _on: boolean) => Promise.resolve());
   boardMocks.refresh.mockClear();
+  boardMocks.rebootBoard.mockReset().mockResolvedValue(undefined);
+  boardMocks.rebootTransport.mockReset().mockResolvedValue(undefined);
+  boardMocks.useRealReboot = false;
+  boardMocks.uptimeMs = null;
+  boardMocks.enterBootloader.mockClear();
+  boardMocks.restarting = false;
+  boardMocks.restartTimedOut = false;
   boardMocks.connected = true;
+  boardMocks.powerStateStale = false;
   boardMocks.lastVerifiedAt = null;
+  boardMocks.physicalFixture = null;
   boardMocks.config = null;
   boardMocks.powerOutputs = [
     { name: "5v_out", controllable: true, state: "on", value: 1 },
@@ -270,9 +329,12 @@ afterEach(() => {
   persistentMocks.state.busy = null;
   persistentMocks.state.supported = false;
   automationMocks.lastAcquire = null;
+  headerMocks.latest = null;
   vi.useRealTimers();
   localStorage.clear();
   scrollIntoViewMock.mockClear();
+  vi.restoreAllMocks();
+  boardMocks.powerUpdatedAt = Date.now();
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
     value: originalMatchMedia,
@@ -280,6 +342,250 @@ afterEach(() => {
 });
 
 describe("App workspace", () => {
+  function drawerVdd5v(view: AppView): HTMLButtonElement {
+    if (!document.body.querySelector("#hardware-controls")) click(byTestId(view.host, "open-hardware-controls"));
+    return document.body.querySelector<HTMLButtonElement>('[data-power-rail="vdd_5v"] [role="switch"]')!;
+  }
+
+  it("uses the real drawer power switch with the same single confirmation and pending gate as the header", async () => {
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+    let resolve!: () => void;
+    boardMocks.setPower.mockReturnValue(new Promise<void>((done) => { resolve = done; }));
+    const view = mountApp();
+    const toggle = drawerVdd5v(view);
+    act(() => { toggle.click(); toggle.click(); });
+    expect(window.confirm).toHaveBeenCalledExactlyOnceWith("status.vdd5v.confirmOn");
+    expect(boardMocks.setPower).toHaveBeenCalledExactlyOnceWith("vdd_5v", true);
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.getAttribute("aria-busy")).toBe("true");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(headerMocks.latest!.powerBusy).toBe(true);
+    await act(async () => { await headerMocks.latest!.onSetVdd5v(true); });
+    expect(window.confirm).toHaveBeenCalledTimes(1);
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(false);
+    await act(async () => resolve());
+    expect(toggle.disabled).toBe(false);
+    expect(headerMocks.latest!.powerBusy).toBe(false);
+  });
+
+  it("keeps the real drawer read-only when its power snapshot expires", async () => {
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+    const view = mountApp();
+    boardMocks.powerStateStale = true;
+    view.rerender();
+    const toggle = drawerVdd5v(view);
+    expect(toggle.disabled).toBe(true);
+    act(() => toggle.click());
+    expect(window.confirm).not.toHaveBeenCalled();
+    expect(boardMocks.setPower).not.toHaveBeenCalled();
+  });
+
+  it("clears a drawer failure after a retry through the shared header action", async () => {
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+    boardMocks.setPower.mockRejectedValueOnce(new Error("device busy"));
+    const view = mountApp();
+    const toggle = drawerVdd5v(view);
+    await act(async () => toggle.click());
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("device busy");
+    await act(async () => { await headerMocks.latest!.onSetVdd5v(true); });
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+    expect(boardMocks.setPower).toHaveBeenCalledTimes(2);
+    expect(window.confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels a drawer action without dispatching or acquiring a task", async () => {
+    vi.mocked(window.confirm).mockReturnValue(false);
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "on", value: 1 });
+    const view = mountApp();
+    const toggle = drawerVdd5v(view);
+    await act(async () => toggle.click());
+    expect(window.confirm).toHaveBeenCalledExactlyOnceWith("status.vdd5v.confirmOff");
+    expect(boardMocks.setPower).not.toHaveBeenCalled();
+    expect(toggle.disabled).toBe(false);
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(true);
+  });
+
+  it.each(["expired", "disconnected", "state changed", "task acquired"])(
+    "rechecks the latest state and lock after drawer confirmation: %s", async (change) => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(100_000);
+      boardMocks.powerUpdatedAt = 100_000;
+      boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+      const view = mountApp();
+      const toggle = drawerVdd5v(view);
+      vi.mocked(window.confirm).mockImplementation(() => {
+        if (change === "expired") now.mockReturnValue(130_000);
+        else if (change === "disconnected") {
+          boardMocks.connected = false;
+          flushSync(() => view.rerender());
+        } else if (change === "state changed") {
+          boardMocks.powerOutputs = boardMocks.powerOutputs.map((output) => output.name === "vdd_5v"
+            ? { ...output, state: "on", value: 1 } : output);
+          flushSync(() => view.rerender());
+        } else {
+          // Acquire the real lock while the confirmation is open.
+          click(byTestId(view.host, "acquire-test-task"));
+        }
+        return true;
+      });
+      await act(async () => toggle.click());
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+      expect(boardMocks.setPower).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[role="alert"]')?.textContent)
+        .toContain(change === "task acquired" ? "task.error.busy" : "status.vdd5v.unavailable");
+      expect(headerMocks.latest!.powerBusy).toBe(false);
+    },
+  );
+
+  it("routes the header toggle only to vdd_5v and holds the global lock until its request settles", async () => {
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+    let resolve!: () => void;
+    boardMocks.setPower.mockReturnValue(new Promise<void>((done) => { resolve = done; }));
+    const view = mountApp();
+    let request!: Promise<void>;
+    await act(async () => { request = headerMocks.latest!.onSetVdd5v(true); });
+    expect(boardMocks.setPower).toHaveBeenCalledExactlyOnceWith("vdd_5v", true);
+    expect(headerMocks.latest!.powerDisabled).toBe(true);
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(false);
+    await act(async () => { resolve(); await request; });
+    expect(headerMocks.latest!.powerDisabled).toBe(false);
+    expect(boardMocks.setSwitch).not.toHaveBeenCalled();
+    expect(boardMocks.rebootBoard).not.toHaveBeenCalled();
+    expect(byId(view.host, "workspace-tab-terminal").getAttribute("aria-selected")).toBe("true");
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(true);
+  });
+
+  it("checks the real task lock even when the header callback predates its acquisition", async () => {
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+    const view = mountApp();
+    const setHeaderPower = headerMocks.latest!.onSetVdd5v;
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(headerMocks.latest!.powerDisabled).toBe(true);
+    await expect(setHeaderPower(true)).rejects.toThrow("task.error.busy");
+    expect(boardMocks.setPower).not.toHaveBeenCalled();
+  });
+
+  it("rejects stale or disconnected state after confirmation without a power request", async () => {
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+    const view = mountApp();
+    const setHeaderPower = headerMocks.latest!.onSetVdd5v;
+    boardMocks.powerStateStale = true;
+    view.rerender();
+    expect(headerMocks.latest!.powerStale).toBe(true);
+    await expect(setHeaderPower(true)).rejects.toThrow("status.vdd5v.unavailable");
+    boardMocks.powerStateStale = false;
+    boardMocks.connected = false;
+    view.rerender();
+    await expect(setHeaderPower(true)).rejects.toThrow("status.vdd5v.unavailable");
+    expect(boardMocks.setPower).not.toHaveBeenCalled();
+  });
+
+  it("releases the header power lock after an error so another task can run", async () => {
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "on", value: 1 });
+    boardMocks.setPower.mockRejectedValueOnce(new Error("hardware rejected request"));
+    const view = mountApp();
+    await act(async () => {
+      await expect(headerMocks.latest!.onSetVdd5v(false)).rejects.toThrow("hardware rejected request");
+    });
+    expect(boardMocks.setPower).toHaveBeenCalledExactlyOnceWith("vdd_5v", false);
+    expect(headerMocks.latest!.powerDisabled).toBe(false);
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(true);
+  });
+
+  it("passes the authoritative timestamp to the header and rejects an expired callback without waiting for a stale render", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    boardMocks.powerUpdatedAt = 100_000;
+    boardMocks.powerOutputs.push({ name: "vdd_5v", controllable: true, state: "off", value: 0 });
+    mountApp();
+    expect(headerMocks.latest!.powerUpdatedAt).toBe(100_000);
+    expect(headerMocks.latest!.powerStale).toBe(false);
+    const setHeaderPower = headerMocks.latest!.onSetVdd5v;
+    now.mockReturnValue(131_000);
+    await expect(setHeaderPower(true)).rejects.toThrow("status.vdd5v.unavailable");
+    expect(boardMocks.setPower).not.toHaveBeenCalled();
+  });
+
+  it("releases the real reboot task after an uptime-confirmed restart with no offline transition", async () => {
+    boardMocks.useRealReboot = true;
+    boardMocks.uptimeMs = 100_000;
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const view = mountApp();
+    click(byId(view.host, "workspace-tab-configuration"));
+    click(byTestId(view.host, "configuration-section-tab-firmware"));
+    const restart = [...view.host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "reboot.action")!;
+    await act(async () => restart.click());
+    expect(boardMocks.rebootTransport).toHaveBeenCalledTimes(1);
+    expect(restart.disabled).toBe(true);
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(false);
+    boardMocks.uptimeMs = 500;
+    view.rerender();
+    expect(boardMocks.connected).toBe(true);
+    expect(restart.disabled).toBe(false);
+    expect(restart.textContent).toBe("reboot.action");
+    expect(view.host.textContent).not.toContain("reboot.reconnectTimeout");
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(true);
+  });
+
+  it("holds a distinct reboot task across maintenance navigation, hides expected outage errors and releases after reconnect", async () => {
+    boardMocks.rebootBoard.mockImplementation(async () => { boardMocks.restarting = true; });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const view = mountApp();
+    click(byId(view.host, "workspace-tab-configuration"));
+    click(byTestId(view.host, "configuration-section-tab-firmware"));
+    const restart = [...view.host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "reboot.action")!;
+    await act(async () => restart.click());
+    expect(confirm).toHaveBeenCalledWith("reboot.confirm");
+    expect(boardMocks.rebootBoard).toHaveBeenCalledTimes(1);
+    expect(boardMocks.enterBootloader).not.toHaveBeenCalled();
+    expect(boardMocks.refresh).not.toHaveBeenCalled();
+    click(byTestId(view.host, "configuration-section-tab-saved"));
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(false);
+    boardMocks.connected = false;
+    view.rerender();
+    expect(view.host.textContent).toContain("reboot.wait");
+    expect(view.host.textContent).not.toContain("banner.unreachable");
+    boardMocks.connected = true;
+    boardMocks.restarting = false;
+    view.rerender();
+    click(byTestId(view.host, "acquire-test-task"));
+    expect(automationMocks.lastAcquire).toBe(true);
+  });
+
+  it("blocks the restart entry while another global hardware task holds the debugger", () => {
+    const view = mountApp();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    click(byTestId(view.host, "acquire-test-task"));
+    click(byId(view.host, "workspace-tab-configuration"));
+    click(byTestId(view.host, "configuration-section-tab-firmware"));
+    const restart = [...view.host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "reboot.action")!;
+    expect(restart.disabled).toBe(true);
+    click(restart);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(boardMocks.rebootBoard).not.toHaveBeenCalled();
+  });
+
+  it("checks the actual task lock again after confirmation before sending a restart", async () => {
+    const view = mountApp();
+    click(byId(view.host, "workspace-tab-configuration"));
+    click(byTestId(view.host, "configuration-section-tab-firmware"));
+    vi.spyOn(window, "confirm").mockImplementation(() => {
+      byTestId<HTMLButtonElement>(view.host, "acquire-test-task").click();
+      return true;
+    });
+    const restart = [...view.host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "reboot.action")!;
+    await act(async () => restart.click());
+    expect(automationMocks.lastAcquire).toBe(true);
+    expect(boardMocks.rebootBoard).not.toHaveBeenCalled();
+    expect(view.host.querySelector('[role="alert"]')?.textContent).toContain("task.error.busy");
+  });
+
   it("renders the terminal as the initial workspace and keeps maintenance separate", () => {
     const { host } = mountApp();
 
@@ -297,8 +603,8 @@ describe("App workspace", () => {
     expect(configurationTab.getAttribute("aria-selected")).toBe("false");
     expect(terminalPanel.hidden).toBe(false);
     expect(logicPanel.hidden).toBe(true);
-    expect(byTestId(host, "serial-card").dataset.vinRoute).toBe("3.3v");
     expect(byTestId(host, "logic-analyzer").textContent).toBe("GP10");
+    expect(byTestId(host, "logic-analyzer").getAttribute("data-layout-groups")).toBe("TEST");
   });
 
   it("switches to the Logic Analyzer panel when its tab is clicked", () => {
@@ -387,16 +693,6 @@ describe("App workspace", () => {
     const terminalTab = byId<HTMLButtonElement>(host, "workspace-tab-terminal");
     expect(document.activeElement).toBe(terminalTab);
     expect(terminalTab.getAttribute("aria-selected")).toBe("true");
-  });
-
-  it("keeps the serial VIN callback mapped to the board vin switch", () => {
-    const { host } = mountApp();
-    const setVin = byTestId(host, "set-vin");
-
-    click(setVin);
-
-    expect(boardMocks.setSwitch).toHaveBeenCalledOnce();
-    expect(boardMocks.setSwitch).toHaveBeenCalledWith("vin", "1.8v");
   });
 
   it("keeps automation full-width and opens device controls on demand", () => {
@@ -512,7 +808,28 @@ describe("App workspace", () => {
     expect(dialog.querySelector('[data-testid="hardware-section-tab-firmware"]')).toBeNull();
   });
 
-  it("keeps GPIO and watchdog controls in the hardware drawer io section", () => {
+  it("moves hardware tab focus and selection with arrows, wraps, and supports Home/End", () => {
+    const view = mountApp();
+    click(byTestId(view.host, "open-hardware-controls"));
+    const power = byTestId<HTMLButtonElement>(document.body, "hardware-section-tab-power");
+    const io = byTestId<HTMLButtonElement>(document.body, "hardware-section-tab-io");
+    act(() => power.focus());
+    expect(power.tabIndex).toBe(0);
+    expect(io.tabIndex).toBe(-1);
+    for (const [from, key, to] of [[power, "ArrowRight", io], [io, "ArrowRight", power],
+      [power, "ArrowLeft", io], [io, "Home", power], [power, "End", io]] as const) {
+      press(from, key);
+      expect(document.activeElement).toBe(to);
+      expect(to.getAttribute("aria-selected")).toBe("true");
+      expect(to.tabIndex).toBe(0);
+      expect((to === power ? io : power).tabIndex).toBe(-1);
+      expect(document.getElementById(to.getAttribute("aria-controls")!)).not.toBeNull();
+    }
+    expect(localStorage.getItem("linkr-hardware-controls-section")).toBe("io");
+  });
+
+  it("places the sole physical GPIO card immediately before Watchdog in the IO drawer", () => {
+    boardMocks.physicalFixture = physicalLayoutFixture();
     const { host } = mountApp();
     click(byTestId(host, "open-hardware-controls"));
     const dialog = document.body.querySelector<HTMLDialogElement>('dialog[aria-labelledby="hardware-controls-title"]');
@@ -521,8 +838,19 @@ describe("App workspace", () => {
     click(byTestId<HTMLButtonElement>(dialog, "hardware-section-tab-io"));
 
     expect(dialog.querySelector('[data-testid="gpio-card"]')).not.toBeNull();
+    expect(dialog.querySelector('[data-testid="gpio-card"]')?.getAttribute("data-layout-groups")).toBe(boardMocks.physicalFixture.layout.groups.map((group) => group.name).join(","));
+    expect(dialog.querySelector('[data-testid="gpio-card"]')?.getAttribute("data-live-count")).toBe("11");
+    expect(dialog.querySelector('[data-testid="gpio-card"]')?.getAttribute("data-control-count")).toBe("11");
     expect(dialog.querySelector('[data-testid="watchdog-card"]')).not.toBeNull();
     expect(dialog.querySelector('[data-testid="gpio-controls-anchor"]')).not.toBeNull();
+    const controls = byTestId(dialog, "gpio-controls-anchor");
+    const watchdog = byTestId(dialog, "watchdog-card");
+    expect(controls.nextElementSibling).toBe(watchdog);
+    expect(controls.parentElement).toBe(watchdog.parentElement);
+    expect([...controls.parentElement!.children]).toEqual([controls, watchdog]);
+    expect(controls.querySelector('[data-testid="gpio-card"]')).not.toBeNull();
+    expect(dialog.querySelectorAll('[data-testid="gpio-card"]')).toHaveLength(1);
+    expect(dialog.querySelector('[data-testid="gpio-reference-column"]')).toBeNull();
   });
 
   it("closes the hardware drawer on an exact backdrop click but not on inside clicks", () => {

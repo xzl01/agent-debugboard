@@ -78,7 +78,7 @@ function checkPlacement(text, before, heading, after, surface, failures) {
 function checkSurfaceMap(surface, text, section, failures) {
   if (surface.path === "apps/radxa_linkr_debugger/README.md") {
     requireHeadings(section.content, APP_HEADINGS, surface.path, failures);
-    checkPlacement(text, "curl -fsS http://172.29.203.1/api/v1/status", surface.heading, "Raw MCUboot OTA API", surface.path, failures);
+    checkPlacement(text, "/api/v1/status", surface.heading, "Raw MCUboot OTA API", surface.path, failures);
     checkApplicationFacts(section.content, surface.path, failures);
   }
   if (surface.path === "skills/radxa-linkr-debugger/SKILL.md") {
@@ -97,20 +97,22 @@ function checkSurfaceMap(surface, text, section, failures) {
 function checkExample(example, spec, failures) {
   if (spec.kind === "cli") {
     const command = normalizeShell(example.command);
-    if (!/(?:^|\s)radxa-linkr-debuggerctl(?:\s|$)/.test(command) || !command.includes(spec.command)) {
-      addFailure(failures, "example-contract", example.surface, `${example.id} must run radxa-linkr-debuggerctl ${spec.command}`);
+    const accepted = [spec.command, ...(spec.commandAlternatives ?? [])];
+    if (!/(?:^|\s)radxa-linkr-debuggerctl(?:\s|$)/.test(command) || !command.includes('--url "$BOARD_URL"') || !accepted.some((candidate) => command.includes(candidate))) {
+      addFailure(failures, "example-contract", example.surface, `${example.id} must run radxa-linkr-debuggerctl ${accepted.join(" or ")}`);
     }
     return;
   }
   const request = curlRequest(example.command);
-  const expectedUrl = `http://172.29.203.1${spec.path}`;
+  const expectedUrl = `$BOARD_URL${spec.path}`;
   if (!/\bcurl\b/.test(request.normalized) || request.url !== expectedUrl || request.method !== spec.method) {
     addFailure(failures, "example-contract", example.surface, `${example.id} must be ${spec.method} ${expectedUrl}`);
   }
-  if (spec.body !== undefined && (!request.hasData || !sameJson(request.body, spec.body))) {
-    addFailure(failures, "example-contract", example.surface, `${example.id} must send ${JSON.stringify(spec.body)}`);
+  const acceptedBodies = [spec.body, ...(spec.bodyAlternatives ?? [])].filter((body) => body !== undefined);
+  if (acceptedBodies.length > 0 && !acceptedBodies.some((body) => request.hasData && sameJson(request.body, body))) {
+    addFailure(failures, "example-contract", example.surface, `${example.id} must send ${acceptedBodies.map((body) => JSON.stringify(body)).join(" or ")}`);
   }
-  if (spec.body === undefined && request.hasData) addFailure(failures, "example-contract", example.surface, `${example.id} must not send a request body`);
+  if (acceptedBodies.length === 0 && request.hasData) addFailure(failures, "example-contract", example.surface, `${example.id} must not send a request body`);
 }
 
 export async function checkPersistentConfigurationDocs(rootPath) {

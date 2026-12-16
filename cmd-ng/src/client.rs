@@ -4,18 +4,67 @@
 // Copyright (c) Jiali Chen <chenjiali@radxa.com>
 
 use crate::client_url::join_request_path;
-pub use crate::client_url::{resolve_base_url, DEFAULT_BASE_URL};
+pub use crate::client_url::resolve_base_url;
+#[cfg(test)]
+pub use crate::client_url::DEFAULT_BASE_URL;
 use crate::persistent_config::{
     ConfigAction, ConfigItemId, ConfigSaveRequest, PersistentConfigResponse,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use reqwest::blocking::{Body, Client};
-use reqwest::{Method, Url};
+use reqwest::header::CONTENT_TYPE;
+use reqwest::{Method, StatusCode, Url};
 use serde_json::Value;
+use std::fmt;
 use std::fs::File;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 const MIN_OTA_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Preserve how the target was selected whenever a worker rebuilds a client.
+/// Configured URLs retain reqwest defaults; discovered peers stay direct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardTarget {
+    pub base_url: String,
+    pub local_ip: Option<Ipv4Addr>,
+}
+
+impl BoardTarget {
+    pub fn direct(base_url: String, local_ip: Ipv4Addr) -> Self {
+        Self {
+            base_url,
+            local_ip: Some(local_ip),
+        }
+    }
+}
+
+impl From<String> for BoardTarget {
+    fn from(base_url: String) -> Self {
+        Self {
+            base_url,
+            local_ip: None,
+        }
+    }
+}
+
+impl From<&str> for BoardTarget {
+    fn from(base_url: &str) -> Self {
+        Self::from(base_url.to_string())
+    }
+}
+
+impl From<&String> for BoardTarget {
+    fn from(base_url: &String) -> Self {
+        Self::from(base_url.as_str())
+    }
+}
+
+impl From<&BoardTarget> for BoardTarget {
+    fn from(target: &BoardTarget) -> Self {
+        target.clone()
+    }
+}
 
 pub(crate) fn ota_upload_timeout(timeout: Duration) -> Duration {
     timeout.max(MIN_OTA_UPLOAD_TIMEOUT)
@@ -23,16 +72,46 @@ pub(crate) fn ota_upload_timeout(timeout: Duration) -> Duration {
 
 #[derive(Debug, Clone)]
 pub struct BoardClient {
-    base_url: String,
+    target: BoardTarget,
     http: Client,
     timeout: Duration,
 }
 
+/// A rejected HTTP response, retaining its body independently of the display text.
+#[derive(Debug)]
+pub struct BoardHttpError {
+    pub status: StatusCode,
+    pub body: String,
+}
+
+impl fmt::Display for BoardHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let detail = self.body.trim();
+        if detail.is_empty() {
+            write!(f, "HTTP {}: {}", self.status, self.status)
+        } else {
+            write!(f, "HTTP {}: {detail}", self.status)
+        }
+    }
+}
+
+impl std::error::Error for BoardHttpError {}
+
 pub trait BoardTransport {
     fn send_text(&self, request: BoardRequest) -> Result<String>;
-    fn send_raw_json(&self, request: BoardRawJsonRequest) -> Result<String>;
     fn upload_binary(&self, request: BoardBinaryUpload) -> Result<String>;
+    fn send_bytes(&self, _request: BoardBytesRequest) -> Result<BoardBytesResponse> {
+        anyhow::bail!("byte-oriented requests are not supported by this transport")
+    }
     fn base_url(&self) -> &str;
+
+    fn target(&self) -> BoardTarget {
+        BoardTarget::from(self.base_url())
+    }
+
+    fn send_reboot(&self) -> Result<Option<String>> {
+        self.send_text(reboot_request()).map(Some)
+    }
 
     fn config_show(&self) -> Result<PersistentConfigResponse> {
         config_response(self.send_text(config_show_request())?, &ConfigAction::Get)
@@ -66,11 +145,20 @@ pub struct BoardRequest {
 }
 
 #[derive(Debug, Clone)]
-pub struct BoardRawJsonRequest {
+pub struct BoardBytesRequest {
     pub method: Method,
     pub path: String,
     pub query: Vec<(String, String)>,
-    pub body: String,
+    pub accept: &'static str,
+    pub content_type: Option<&'static str>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardBytesResponse {
+    pub status: StatusCode,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -83,18 +171,37 @@ pub struct BoardBinaryUpload {
 
 impl BoardClient {
     pub fn new(base_url: &str, timeout: Duration) -> Result<Self> {
-        let base_url = resolve_base_url(base_url);
+        let target = BoardTarget::from(resolve_base_url(base_url));
         let http = Client::builder().timeout(timeout).build()?;
         Ok(Self {
-            base_url,
+            target,
+            http,
+            timeout,
+        })
+    }
+
+    pub fn from_target(target: impl Into<BoardTarget>, timeout: Duration) -> Result<Self> {
+        let mut target = target.into();
+        let Some(local_ip) = target.local_ip else {
+            return Self::new(&target.base_url, timeout);
+        };
+        target.base_url = resolve_base_url(&target.base_url);
+        let http = Client::builder()
+            .timeout(timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .local_address(IpAddr::V4(local_ip))
+            .build()?;
+        Ok(Self {
+            target,
             http,
             timeout,
         })
     }
 
     fn request_url(&self, path: &str, query: &[(String, String)]) -> Result<Url> {
-        let mut url = Url::parse(&self.base_url)
-            .with_context(|| format!("parse base URL {:?}", self.base_url))?;
+        let mut url = Url::parse(&self.target.base_url)
+            .with_context(|| format!("parse base URL {:?}", self.target.base_url))?;
         let joined_path = join_request_path(url.path(), path);
         url.set_path(&joined_path);
         if !query.is_empty() {
@@ -104,6 +211,20 @@ impl BoardClient {
             }
         }
         Ok(url)
+    }
+
+    fn send_request(&self, request: BoardRequest) -> Result<reqwest::blocking::Response> {
+        let url = self.request_url(&request.path, &request.query)?;
+        let mut builder = self
+            .http
+            .request(request.method, url)
+            .header("Accept", "application/json");
+        if let Some(body) = request.body {
+            builder = builder
+                .header("Content-Type", "application/json")
+                .json(&body);
+        }
+        Ok(builder.send()?)
     }
 
     fn send_config(
@@ -134,13 +255,7 @@ impl BoardClient {
         let status = response.status();
         let text = Self::response_body(response)?;
         if !status.is_success() {
-            let message = text.trim();
-            let detail = if message.is_empty() {
-                status.to_string()
-            } else {
-                message.to_string()
-            };
-            bail!("HTTP {status}: {detail}");
+            return Err(BoardHttpError { status, body: text }.into());
         }
 
         Ok(text)
@@ -153,30 +268,7 @@ impl BoardClient {
 
 impl BoardTransport for BoardClient {
     fn send_text(&self, request: BoardRequest) -> Result<String> {
-        let url = self.request_url(&request.path, &request.query)?;
-        let mut builder = self
-            .http
-            .request(request.method, url)
-            .header("Accept", "application/json");
-        if let Some(body) = request.body {
-            builder = builder
-                .header("Content-Type", "application/json")
-                .json(&body);
-        }
-
-        Self::response_text(builder.send()?)
-    }
-
-    fn send_raw_json(&self, request: BoardRawJsonRequest) -> Result<String> {
-        let url = self.request_url(&request.path, &request.query)?;
-        let response = self
-            .http
-            .request(request.method, url)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .body(request.body)
-            .send()?;
-        Self::response_text(response)
+        Self::response_text(self.send_request(request)?)
     }
 
     fn upload_binary(&self, request: BoardBinaryUpload) -> Result<String> {
@@ -194,8 +286,47 @@ impl BoardTransport for BoardClient {
         Self::response_body(response)
     }
 
+    fn send_bytes(&self, request: BoardBytesRequest) -> Result<BoardBytesResponse> {
+        let url = self.request_url(&request.path, &request.query)?;
+        let mut builder = self
+            .http
+            .request(request.method, url)
+            .header("Accept", request.accept);
+        if let Some(content_type) = request.content_type {
+            builder = builder.header("Content-Type", content_type);
+        }
+        if !request.body.is_empty() {
+            builder = builder.body(request.body);
+        }
+        let response = builder.send()?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = response.bytes().context("read response body")?.to_vec();
+        Ok(BoardBytesResponse {
+            status,
+            content_type,
+            body,
+        })
+    }
+
     fn base_url(&self) -> &str {
-        &self.base_url
+        &self.target.base_url
+    }
+
+    fn target(&self) -> BoardTarget {
+        self.target.clone()
+    }
+
+    fn send_reboot(&self) -> Result<Option<String>> {
+        let response = self.send_request(reboot_request())?;
+        if response.status() == StatusCode::ACCEPTED {
+            return Ok(None);
+        }
+        Self::response_text(response).map(Some)
     }
 
     fn config_show(&self) -> Result<PersistentConfigResponse> {
@@ -212,6 +343,15 @@ impl BoardTransport for BoardClient {
 
     fn config_clear(&self) -> Result<PersistentConfigResponse> {
         self.send_config(config_clear_request(), ConfigAction::Clear)
+    }
+}
+
+pub(crate) fn reboot_request() -> BoardRequest {
+    BoardRequest {
+        method: Method::POST,
+        path: "/api/v1/reboot".to_string(),
+        query: vec![],
+        body: None,
     }
 }
 

@@ -40,6 +40,13 @@ fn transform_reading(mut reading: AdcReading) -> Result<AdcReading, String> {
             if reading.unit != "A" && reading.unit != "uA" {
                 return Err(format!("invalid current ADC unit {:?}", reading.unit));
             }
+            reading.voltage_uv = if reading.voltage_valid == Some(false) {
+                None
+            } else {
+                reading
+                    .voltage_uv
+                    .or_else(|| reading.mv.map(|mv| mv.saturating_mul(1000)))
+            };
             let current_ua = match (
                 reading.current_ua,
                 reading.value,
@@ -64,6 +71,13 @@ fn transform_reading(mut reading: AdcReading) -> Result<AdcReading, String> {
             reading.ma_est = None;
             reading.power_enabled = None;
             reading.current_ua = None;
+            if reading.voltage_valid == Some(false) {
+                reading.value = None;
+                reading.voltage_uv = None;
+                return Ok(reading);
+            }
+            // Firmware supplies the canonical voltage for the role. raw/mv are
+            // pad diagnostics, not a fallback or a host-side scaling input.
             let voltage_uv = match (
                 reading.voltage_uv,
                 reading.value,

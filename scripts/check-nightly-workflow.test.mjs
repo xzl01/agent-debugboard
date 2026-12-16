@@ -13,22 +13,22 @@ const LEGACY_SCHEDULE_MANUAL_TRIGGER = `on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 `;
-const DEV_PUSH_TRIGGER = `on:
+const NEXT_PUSH_TRIGGER = `on:
   push:
     branches:
-      - dev
+      - next
 `;
-const DEV_PUSH_AND_SCHEDULE_TRIGGER = `on:
+const NEXT_PUSH_AND_SCHEDULE_TRIGGER = `on:
   push:
     branches:
-      - dev
+      - next
   schedule:
     - cron: "0 3 * * *"
 `;
-const DEV_PUSH_AND_WORKFLOW_DISPATCH_TRIGGER = `on:
+const NEXT_PUSH_AND_WORKFLOW_DISPATCH_TRIGGER = `on:
   push:
     branches:
-      - dev
+      - next
   workflow_dispatch:
 `;
 const BARE_PUSH_TRIGGER = `on:
@@ -39,15 +39,21 @@ const MAIN_ONLY_PUSH_TRIGGER = `on:
     branches:
       - main
 `;
-const DEV_AND_MAIN_PUSH_TRIGGER = `on:
+const NEXT_AND_MAIN_PUSH_TRIGGER = `on:
+  push:
+    branches:
+      - next
+      - main
+`;
+const DEV_ONLY_PUSH_TRIGGER = `on:
   push:
     branches:
       - dev
-      - main
 `;
 const CANONICAL_UF2_COPY = "cp build/radxa_linkr_debugger/radxa-linkr-debugger-rp2350.uf2 release-assets/radxa-linkr-debugger-rp2350.uf2";
 const UF2_PROVENANCE_CMP = "cmp ../build/radxa_linkr_debugger/radxa-linkr-debugger-rp2350.uf2 dist/release/radxa-linkr-debugger-rp2350.uf2";
 const BASELINE = await readFile(path.join(ROOT, WORKFLOW_PATH), "utf8");
+const BUILD_BASELINE = await readFile(path.join(ROOT, ".github/workflows/build.yml"), "utf8");
 const RELEASE_BASELINE = await readFile(path.join(ROOT, ".github/workflows/release.yml"), "utf8");
 const CRLF_BASELINE = BASELINE.replace(/\n/g, "\r\n");
 
@@ -101,6 +107,14 @@ test("tagged and nightly releases share the native package workflow", () => {
   }
 });
 
+test("Zephyr setup uses the independently verified build pin, not just any matching local SHA", () => {
+  const pin = "be8136a8bba01580485d98b7ad2d32477c36a49a";
+  for (const workflow of [BUILD_BASELINE, RELEASE_BASELINE, BASELINE]) {
+    assert.ok(workflow.includes(`zephyrproject-rtos/action-zephyr-setup@${pin} # v1`));
+    assert.ok(!workflow.includes("66a907961072acaa85313d2e064e9f071141265a"));
+  }
+});
+
 test("guard 1/4: checker modules stay within the source-size contract", async () => {
   for (const relativePath of ["scripts/check-nightly-workflow.mjs", "scripts/check-nightly-workflow.test.mjs"]) assert.ok(pureLoc(await readFile(path.join(ROOT, relativePath), "utf8")) <= 250, relativePath);
 });
@@ -109,8 +123,8 @@ test("guard 2/4: current nightly workflow baseline passes", async () => {
   await withRepo(BASELINE, async (root) => assert.equal((await checkNightlyWorkflow(root)).ok, true));
 });
 
-test("guard 3/4: exact dev-only trigger contract", async () => {
-  await withRepo(replaceRootTrigger(BASELINE, DEV_PUSH_TRIGGER), async (root) => {
+test("guard 3/4: exact next-only trigger contract", async () => {
+  await withRepo(replaceRootTrigger(BASELINE, NEXT_PUSH_TRIGGER), async (root) => {
     const result = await checkNightlyWorkflow(root);
     assert.equal(result.ok, true, formatFailures(result.failures));
   });
@@ -125,20 +139,25 @@ test("guard 4/4: CRLF baseline survives root-trigger replacement", async () => {
 
 const TRIGGER_MUTATIONS = [
   ["rejects legacy schedule+workflow_dispatch trigger", LEGACY_SCHEDULE_MANUAL_TRIGGER],
-  ["rejects dev+schedule trigger", DEV_PUSH_AND_SCHEDULE_TRIGGER],
-  ["rejects dev+workflow_dispatch trigger", DEV_PUSH_AND_WORKFLOW_DISPATCH_TRIGGER],
+  ["rejects next+schedule trigger", NEXT_PUSH_AND_SCHEDULE_TRIGGER],
+  ["rejects next+workflow_dispatch trigger", NEXT_PUSH_AND_WORKFLOW_DISPATCH_TRIGGER],
   ["rejects bare unfiltered push trigger", BARE_PUSH_TRIGGER],
   ["rejects main-only push trigger", MAIN_ONLY_PUSH_TRIGGER],
-  ["rejects dev+main push trigger", DEV_AND_MAIN_PUSH_TRIGGER],
+  ["rejects next+main push trigger", NEXT_AND_MAIN_PUSH_TRIGGER],
+  ["rejects the former dev-only push trigger", DEV_ONLY_PUSH_TRIGGER],
 ];
 
 const ROOT_TRIGGER_REGRESSIONS = [
-  ["rejects missing root on block", "W01", replaceOnce(BASELINE, DEV_PUSH_TRIGGER, "")],
-  ["rejects two root on blocks before permissions", "W01", replaceOnce(BASELINE, DEV_PUSH_TRIGGER, `${DEV_PUSH_TRIGGER}${MAIN_ONLY_PUSH_TRIGGER}`)],
-  ["rejects second root on block after permissions", "W01", replaceOnce(replaceRootTrigger(BASELINE, DEV_PUSH_TRIGGER), "\npermissions:\n  contents: read\n", `\npermissions:\n  contents: read\n\n${MAIN_ONLY_PUSH_TRIGGER}`)],
+  ["rejects missing root on block", "W01", replaceOnce(BASELINE, NEXT_PUSH_TRIGGER, "")],
+  ["rejects two root on blocks before permissions", "W01", replaceOnce(BASELINE, NEXT_PUSH_TRIGGER, `${NEXT_PUSH_TRIGGER}${MAIN_ONLY_PUSH_TRIGGER}`)],
+  ["rejects second root on block after permissions", "W01", replaceOnce(replaceRootTrigger(BASELINE, NEXT_PUSH_TRIGGER), "\npermissions:\n  contents: read\n", `\npermissions:\n  contents: read\n\n${MAIN_ONLY_PUSH_TRIGGER}`)],
 ];
 
 const MUTATIONS = [
+  ["rejects the known nonexistent Zephyr setup commit", "W05", "zephyrproject-rtos/action-zephyr-setup@be8136a8bba01580485d98b7ad2d32477c36a49a", "zephyrproject-rtos/action-zephyr-setup@66a907961072acaa85313d2e064e9f071141265a"],
+  ["rejects missing Zopfli installation", "W17", "          sudo apt-get install -y zopfli\n", ""],
+  ["rejects missing Zopfli executable verification", "W17", "          command -v zopfli\n", ""],
+  ["rejects conditional Zopfli setup", "W17", "      - name: Install embedded Web compression tool\n", "      - name: Install embedded Web compression tool\n        if: ${{ false }}\n"],
   ["rejects bypassing the complete validation workflow", "W04", "    uses: ./.github/workflows/build.yml", "    uses: ./.github/workflows/other.yml"],
   ["rejects an unlocked nightly CLI build", "W14", "cargo build --locked --release --manifest-path", "cargo build --release --manifest-path"],
   ["rejects packaging the application-only UF2", "W15", CANONICAL_UF2_COPY, `${CANONICAL_UF2_COPY}\n          cp build/radxa_linkr_debugger/radxa_linkr_debugger/zephyr/zephyr.uf2 release-assets/radxa-linkr-debugger-rp2350.uf2`],
@@ -182,6 +201,19 @@ const MUTATIONS = [
   ["rejects clobber on staged upload", "W11", `gh release upload "$CANDIDATE_TAG" "bundle/release/$payload" --repo "$GITHUB_REPOSITORY"`, `gh release upload "$CANDIDATE_TAG" "bundle/release/$payload" --clobber --repo "$GITHUB_REPOSITORY"`],
   ["rejects disabled candidate duplicate rejection", "W12", "if [[ \"$candidate_rows\" == *$'\\n'* ]]; then\n            printf 'duplicate nightly candidate releases", "if false; then\n            printf 'duplicate nightly candidate releases"],
 ];
+
+for (const readme of Object.keys(READMES)) {
+  const allocationLabel = readme === "README.md" ? "total backing allocation" : "总后备分配";
+  for (const [current, obsolete] of [["43008 B", "30720 B"], [`144184 B ${allocationLabel}`, `161144 B ${allocationLabel}`]]) {
+    test(`W13: ${readme} rejects obsolete ${obsolete}`, async () => {
+      await withRepo(BASELINE, async (root) => {
+        await writeFile(path.join(root, readme), replaceOnce(READMES[readme], current, obsolete));
+        const result = await checkNightlyWorkflow(root);
+        assert.ok(result.failures.some((failure) => failure.code === "W13" && failure.surface === readme), formatFailures(result.failures));
+      });
+    });
+  }
+}
 
 for (const [index, [name, workflow]] of TRIGGER_MUTATIONS.entries()) {
   test(`trigger ${index + 1}/${TRIGGER_MUTATIONS.length}: ${name}`, async () => {

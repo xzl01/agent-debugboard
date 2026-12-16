@@ -1,4 +1,4 @@
-use super::controls::control_targets;
+use super::controls::{control_items, ControlItem};
 use super::model::TuiModel;
 
 pub(super) const FALLBACK_GROUP: &str = "GPIO";
@@ -9,6 +9,7 @@ pub(super) struct GpioCell {
     pub(super) item_index: usize,
     pub(super) name: String,
     pub(super) group: String,
+    pub(super) right_edge: bool,
     pub(super) label: String,
     pub(super) note: String,
 }
@@ -36,31 +37,34 @@ impl PendingPin {
 }
 
 fn pending_pins(model: &TuiModel) -> Vec<PendingPin> {
-    let offset = control_targets(model).len() + model.switches.len();
+    let items = control_items(model);
     model
         .gpio_names
         .iter()
-        .enumerate()
-        .map(|(position, name)| {
+        .filter_map(|name| {
+            let item_index = items
+                .iter()
+                .position(|item| matches!(item, ControlItem::Gpio(gpio) if gpio == name))?;
             let layout = model.gpio_layouts.get(name);
-            PendingPin {
-                item_index: offset + position,
+            Some(PendingPin {
+                item_index,
                 name: name.clone(),
                 group: layout.and_then(|layout| layout.group.clone()),
                 label: layout.and_then(|layout| layout.label.clone()),
                 row: layout.and_then(|layout| layout.row),
                 column: layout.and_then(|layout| layout.column),
                 note: model.gpio_notes.get(name).cloned().unwrap_or_default(),
-            }
+            })
         })
         .collect()
 }
 
-fn to_cell(pin: &PendingPin, group: &str, label: &str) -> GpioCell {
+fn to_cell(pin: &PendingPin, group: &str, label: &str, right_edge: bool) -> GpioCell {
     GpioCell {
         item_index: pin.item_index,
         name: pin.name.clone(),
         group: group.to_string(),
+        right_edge,
         label: label.to_string(),
         note: pin.note.clone(),
     }
@@ -75,6 +79,7 @@ fn chunk_row(cells: Vec<GpioCell>, rows: &mut Vec<GpioVisualRow>) {
 }
 
 fn project_complete(
+    model: &TuiModel,
     pins: &[PendingPin],
     rows: &mut Vec<GpioVisualRow>,
     fallback: &mut Vec<PendingPin>,
@@ -87,7 +92,17 @@ fn project_complete(
             }
         }
     }
+    // Stable sorting preserves first appearance for equal orders and for all
+    // undescribed groups, which follow the explicitly ordered groups.
+    group_order.sort_by_key(|group| match model.gpio_layout_groups.get(group) {
+        Some(metadata) => (false, metadata.order),
+        None => (true, 0),
+    });
     for group in &group_order {
+        let right_edge = model
+            .gpio_layout_groups
+            .get(group)
+            .is_some_and(|metadata| metadata.edge == "right");
         let members: Vec<&PendingPin> = pins
             .iter()
             .filter(|pin| pin.group.as_ref() == Some(group))
@@ -120,7 +135,7 @@ fn project_complete(
                 .iter()
                 .map(|pin| {
                     let label = pin.label.as_deref().unwrap_or(&pin.name);
-                    to_cell(pin, group, label)
+                    to_cell(pin, group, label, right_edge)
                 })
                 .collect();
             chunk_row(cells, rows);
@@ -138,11 +153,11 @@ fn paired_rows(model: &TuiModel) -> Vec<GpioVisualRow> {
         .cloned()
         .collect();
     fallback.extend(pins.iter().filter(|pin| !pin.is_complete()).cloned());
-    project_complete(&complete, &mut rows, &mut fallback);
+    project_complete(model, &complete, &mut rows, &mut fallback);
     fallback.sort_by_key(|pin| pin.item_index);
     let cells: Vec<GpioCell> = fallback
         .iter()
-        .map(|pin| to_cell(pin, FALLBACK_GROUP, &pin.name))
+        .map(|pin| to_cell(pin, FALLBACK_GROUP, &pin.name, false))
         .collect();
     chunk_row(cells, &mut rows);
     rows
@@ -165,8 +180,11 @@ pub(super) fn gpio_visual_rows(model: &TuiModel) -> Vec<GpioVisualRow> {
 }
 
 pub(super) fn projected_lines(model: &TuiModel) -> Vec<Vec<usize>> {
-    let mut lines: Vec<Vec<usize>> = (0..control_targets(model).len() + model.switches.len())
-        .map(|index| vec![index])
+    let mut lines: Vec<Vec<usize>> = control_items(model)
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !matches!(item, ControlItem::Gpio(_)))
+        .map(|(index, _)| vec![index])
         .collect();
     for row in gpio_visual_rows(model) {
         lines.push(row.cells.iter().map(|cell| cell.item_index).collect());
@@ -175,5 +193,8 @@ pub(super) fn projected_lines(model: &TuiModel) -> Vec<Vec<usize>> {
 }
 
 pub(super) fn gpio_line_start(model: &TuiModel) -> usize {
-    control_targets(model).len() + model.switches.len()
+    control_items(model)
+        .iter()
+        .filter(|item| !matches!(item, ControlItem::Gpio(_)))
+        .count()
 }

@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { POLICY_FILES, checkRepositoryGateContents } from "./check-repository-gates.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ZOPFLI_AVAILABLE = spawnSync("zopfli", ["--version"]).status === 0;
 const PRJ_CONFIG = "apps/radxa_linkr_debugger/prj.conf";
 const HIL_SPEC = "docs/testing/hil-functional-test-spec.md";
 const OTA_HIL = "docs/testing/scripts/web-ota-hil.sh";
@@ -18,12 +21,14 @@ const NIGHTLY_WORKFLOW = ".github/workflows/nightly.yml";
 const NATIVE_PACKAGES_WORKFLOW = ".github/workflows/native-packages.yml";
 const NIX_PACKAGE = "nix/package.nix";
 const DESKTOP_ENTRY = "packaging/radxa-linkr-debugger.desktop";
+const WEBUSB_UDEV_RULE = "packaging/udev/70-linkr-webusb.rules";
 const DEBIAN_CONTROL = "debian/control";
 const DEBIAN_RULES = "debian/rules";
 const RPM_SPEC = "packaging/redhat/radxa-linkr-debugger.spec";
 const PKGBUILD = "packaging/archlinux/PKGBUILD";
 const VERSION_BUMP_WORKFLOW = ".github/workflows/version-bump.yml";
 const APP_CMAKE = "apps/radxa_linkr_debugger/CMakeLists.txt";
+const ROM_SECTIONS = "apps/radxa_linkr_debugger/sections-rom.ld";
 const RAM_SECTIONS = "apps/radxa_linkr_debugger/sections-ram.ld";
 const CAPTURE_ARENA_HEADER = "apps/radxa_linkr_debugger/src/linkr_debugger_capture_arena.h";
 const CAPTURE_ARENA_SOURCE = "apps/radxa_linkr_debugger/src/linkr_debugger_capture_arena.c";
@@ -37,6 +42,7 @@ const LOGIC_ANALYZER_DOC = "docs/reference/logic-analyzer.md";
 const DOCS_INDEX = "docs/README.md";
 const MEMORY_POLICY_FILES = Object.freeze([
   APP_CMAKE,
+  ROM_SECTIONS,
   RAM_SECTIONS,
   CAPTURE_ARENA_HEADER,
   CAPTURE_ARENA_SOURCE,
@@ -107,9 +113,9 @@ async function optimizedMemoryContents() {
     ["CONFIG_NET_BUF_RX_COUNT", "64"],
     ["CONFIG_NET_BUF_TX_COUNT", "64"],
     ["CONFIG_HEAP_MEM_POOL_SIZE", "49152"],
-    ["CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE", "2400"],
+    ["CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE", "4096"],
     ["CONFIG_NET_IPV6", "n"],
-    ["CONFIG_I2C", "n"],
+    ["CONFIG_I2C", "y"],
     ["CONFIG_SPI", "n"],
     ["CONFIG_MAIN_STACK_SIZE", "2048"],
   ];
@@ -126,10 +132,11 @@ async function optimizedMemoryContents() {
   KEEP(*(.bss.pre_capture.sigrok_runtime))
   KEEP(*(.bss.pre_capture.ws_clients))
 } GROUP_NOLOAD_LINK_IN(RAMABLE_REGION, RAMABLE_REGION)
-ASSERT(SIZEOF(.bss.pre_capture) == 0xDA40, "pre-capture size")
+ASSERT(SIZEOF(.bss.pre_capture) == 0xDA80, "pre-capture size")
 ASSERT(__data_region_end <= 0x20010000, "pre-capture start")
 ASSERT(__bss_start == 0x20010000, "generic BSS start")
 ASSERT((__bss_start & 0x7fff) == 0, "generic BSS alignment")
+ASSERT(_image_ram_size <= 0x7A000, "RAM image exceeds 499712 B: _image_ram_size must stay <= 0x7A000, reserving 32768 B of 532480 B")
 `);
   let sigrokSource = contents.get(SIGROK_SOURCE);
   sigrokSource = appendIfMissing(sigrokSource, "Z_GENERIC_SECTION(.bss.pre_capture.sigrok_runtime)", `static struct linkr_debugger_sigrok_linkr_runtime linkr_debugger_sigrok_linkr_runtime
@@ -149,11 +156,16 @@ ASSERT((__bss_start & 0x7fff) == 0, "generic BSS alignment")
   let wsSource = contents.get(WS_SOURCE);
   wsSource = appendIfMissing(wsSource, "Z_GENERIC_SECTION(.bss.pre_capture.ws_clients)", `static struct linkr_debugger_ws_client linkr_debugger_ws_clients
   Z_GENERIC_SECTION(.bss.pre_capture.ws_clients);`);
-  wsSource = appendIfMissing(wsSource, "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28704U)", "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28704U);");
+  wsSource = appendIfMissing(wsSource, "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28768U)", "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28768U);");
+  wsSource = appendIfMissing(wsSource, "linkr_debugger_ws_client_sidecars[LINKR_DEBUGGER_WS_SIDECAR_COUNT]", `static struct linkr_debugger_ws_client_sidecar
+  linkr_debugger_ws_client_sidecars[LINKR_DEBUGGER_WS_SIDECAR_COUNT];
+BUILD_ASSERT(sizeof(struct linkr_debugger_ws_client_sidecar) == 1096U);
+BUILD_ASSERT(sizeof(linkr_debugger_ws_client_sidecars) == 4384U);`);
   wsSource = appendIfMissing(wsSource, "static K_THREAD_STACK_DEFINE(linkr_debugger_adc_sampler_stack, 2048)", "static K_THREAD_STACK_DEFINE(linkr_debugger_adc_sampler_stack, 2048);");
   wsSource = appendIfMissing(wsSource, "memset(linkr_debugger_ws_clients, 0, sizeof(linkr_debugger_ws_clients))", `void memory_contract_ws_init(void)
 {
   memset(linkr_debugger_ws_clients, 0, sizeof(linkr_debugger_ws_clients));
+  memset(linkr_debugger_ws_client_sidecars, 0, sizeof(linkr_debugger_ws_client_sidecars));
   k_mutex_init(&linkr_debugger_ws_clients_lock);
 }`);
   contents.set(WS_SOURCE, wsSource);
@@ -210,6 +222,196 @@ async function runSourceGate(workflow, requested, inherited) {
 
 test("accepts the complete repository gate contract", async () => {
   assert.deepEqual(checkRepositoryGateContents(await repositoryContents()), { ok: true, failures: [] });
+});
+
+test("firmware rebuilds install and verify Zopfli before building, including release/nightly", async (t) => {
+  const baseline = await repositoryContents();
+  for (const relative of [BUILD_WORKFLOW, RELEASE_WORKFLOW, NIGHTLY_WORKFLOW]) {
+    for (const command of ["sudo apt-get update", "sudo apt-get install -y zopfli", "command -v zopfli"]) {
+      await t.test(`${relative}: missing ${command}`, () => {
+        const result = checkRepositoryGateContents(mutationAll(baseline, relative, command, "true"));
+        assert.ok(result.failures.some(({ code, surface }) => code === "G20" && surface === relative));
+      });
+    }
+    await t.test(`${relative}: conditional dependency installation`, () => {
+      const name = relative === BUILD_WORKFLOW ? "Install embedded resource compressor" : "Install embedded Web compression tool";
+      const result = checkRepositoryGateContents(mutation(baseline, relative,
+        `      - name: ${name}\n`,
+        `      - name: ${name}\n        if: \${{ false }}\n`));
+      assert.ok(result.failures.some(({ code }) => code === "G20"));
+    });
+  }
+});
+
+test("ARM64 host CLI smoke tests use the matching portable QEMU package and executable", async (t) => {
+  const baseline = await repositoryContents();
+  assert.deepEqual(checkRepositoryGateContents(baseline), { ok: true, failures: [] });
+
+  for (const relative of [BUILD_WORKFLOW, RELEASE_WORKFLOW]) {
+    for (const [name, before, after] of [
+      ["legacy package name", "sudo apt-get install -y --no-install-recommends qemu-user", "sudo apt-get install -y qemu-user-static"],
+      ["legacy executable name", "qemu-aarch64 \"${{ matrix.binary_path }}\"", "qemu-aarch64-static \"${{ matrix.binary_path }}\""],
+    ]) {
+      await t.test(`${relative}: rejects ${name}`, () => {
+        const result = checkRepositoryGateContents(mutationAll(baseline, relative, before, after));
+        assert.equal(result.ok, false);
+        assert.ok(result.failures.some(({ code }) => code === "G12"));
+      });
+    }
+  }
+});
+
+test("make check retains the local Host/decoder/version CI subset without firmware races", async (t) => {
+  const baseline = await repositoryContents();
+  for (const target of ["host-fmt", "host-clippy", "host-test", "decoder-fmt", "decoder-clippy", "decoder-test", "version-check"]) {
+    await t.test(`requires ${target} in check prerequisites`, () => {
+      const original = baseline.get("Makefile").match(/^check:.*$/m)[0];
+      const result = checkRepositoryGateContents(mutation(baseline, "Makefile", original, original.replace(` ${target}`, "")));
+      assert.ok(result.failures.some(({ code }) => code === "G12"));
+    });
+  }
+  for (const [before, after] of [
+    ["cargo test --locked --manifest-path host-tools/Cargo.toml --all-targets", "cargo test --manifest-path host-tools/Cargo.toml"],
+    [".NOTPARALLEL: all check", ""],
+    ["check: gates", "check: firmware gates"],
+    ["check: gates", "check: host-test gates"],
+  ]) {
+    await t.test(`rejects local gate drift: ${before} -> ${after}`, () => {
+      const result = checkRepositoryGateContents(mutation(baseline, "Makefile", before, after));
+      assert.ok(result.failures.some(({ code }) => code === "G12"));
+    });
+  }
+});
+
+test("make dry-run visits Host/decoder/version once and never builds firmware in check", () => {
+  const result = spawnSync("make", ["--dry-run", "-j4", "NIX=bash -c", "check"], { cwd: ROOT, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  for (const command of [
+    "cargo fmt --manifest-path host-tools/Cargo.toml --all --check",
+    "cargo clippy --locked --manifest-path host-tools/Cargo.toml --all-targets -- -D warnings",
+    "cargo test --locked --manifest-path host-tools/Cargo.toml --all-targets",
+    "cargo fmt --manifest-path web/decoder/Cargo.toml --all --check",
+    "cargo clippy --locked --manifest-path web/decoder/Cargo.toml --all-targets --all-features -- -D warnings",
+    "cargo test --locked --manifest-path web/decoder/Cargo.toml --all-targets",
+    "python3 scripts/version_sync.py check",
+  ]) assert.equal(result.stdout.split(command).length - 1, 1, command);
+  assert.doesNotMatch(result.stdout, /west build|nix flake check/);
+});
+
+test("Zopfli build contract compresses all embedded assets outside web-dist without file2hex gzip", async () => {
+  const contents = await repositoryContents();
+  const cmake = contents.get(APP_CMAKE);
+  assert.match(cmake, /find_program\(ZOPFLI_EXECUTABLE NAMES zopfli REQUIRED\)/);
+  assert.doesNotMatch(cmake, /--gzip\b/);
+  assert.match(cmake, /set\(linkr_debugger_web_gen_dir \$\{ZEPHYR_BINARY_DIR\}\/include\/generated\)/);
+  assert.match(cmake, /set\(gzip_file "\$\{linkr_debugger_web_gen_dir\}\/\$\{output_name\}\.gz"\)/);
+  assert.match(cmake, /COMMAND \$\{Python3_EXECUTABLE\} "\$\{linkr_debugger_zopfli_script\}"\s+--zopfli "\$\{ZOPFLI_EXECUTABLE\}"\s+--input "\$\{source_file\}" --output "\$\{gzip_file\}"/);
+  assert.match(cmake, /DEPENDS "\$\{source_file\}" "\$\{linkr_debugger_zopfli_script\}"\s+"\$\{ZOPFLI_EXECUTABLE\}"/);
+  assert.match(cmake, /generate_inc_file_for_target\(app "\$\{gzip_file\}" "\$\{gzip_file\}\.inc"\)/);
+  const resources = [...cmake.matchAll(/linkr_debugger_embed_web_resource\(\s*(\S+)\s+(\S+)\s*\)/g)]
+    .map(([, source, output]) => [source, output]);
+  assert.deepEqual(resources, [
+    ["index.html", "linkr_debugger_web_index.html"],
+    ["linkr-mark.svg", "linkr_debugger_web_linkr_mark.svg"],
+    ["linkr-logo.svg", "linkr_debugger_web_linkr_logo.svg"],
+    ["robots.txt", "linkr_debugger_web_robots.txt"],
+    ["assets/app.css", "linkr_debugger_web_app.css"],
+    ["assets/app.js", "linkr_debugger_web_app.js"],
+    ["assets/decoder/logic-decoder.js", "linkr_debugger_web_logic_decoder.js"],
+    ["assets/decoder/logic-decoder_bg.wasm", "linkr_debugger_web_logic_decoder_bg.wasm"],
+  ]);
+  for (const file of ["shell.nix", "flake.nix"]) assert.match(contents.get(file), /^\s+pkgs\.zopfli\s*$/m);
+  const firmware = workflowJob(contents.get(BUILD_WORKFLOW), "firmware");
+  assert.match(firmware, /sudo apt-get install -y zopfli\s+command -v zopfli/);
+  assert.ok(firmware.indexOf("sudo apt-get install -y zopfli") < firmware.indexOf("west build"));
+  assert.match(workflowJob(contents.get(BUILD_WORKFLOW), "scripts"), /sudo apt-get install[^\n]*\bzopfli\b/);
+});
+
+function runZopfli(source, output, zopfli = "zopfli") {
+  return spawnSync("python3", [
+    path.join(ROOT, "apps/radxa_linkr_debugger/scripts/zopfli_compress.py"),
+    "--zopfli", zopfli, "--input", source, "--output", output,
+  ], { encoding: "utf8" });
+}
+
+test("Zopfli Python CLI preserves exact bytes and zero mtime with reproducible gzip hashes",
+  { skip: ZOPFLI_AVAILABLE ? false : "zopfli not installed" }, async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "linkr-zopfli-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dist = path.join(root, "web-dist");
+  await mkdir(dist);
+  const generated = path.join(root, "build", "generated");
+  for (const [name, data] of [
+    ["asset with spaces.wasm", Buffer.from([...Array(256).keys(), ...Buffer.from("Linkr UI ".repeat(80))])],
+    ["empty.txt", Buffer.alloc(0)],
+  ]) {
+    const source = path.join(dist, name);
+    const output = path.join(generated, `${name}.gz`);
+    await writeFile(source, data);
+    let result = runZopfli(source, output);
+    assert.equal(result.status, 0, result.stderr);
+    const first = await readFile(output);
+    assert.deepEqual(gunzipSync(first), data);
+    assert.deepEqual(first.subarray(0, 8), Buffer.from([31, 139, 8, 0, 0, 0, 0, 0]));
+    await utimes(source, 1700000000, 1700000000);
+    result = runZopfli(source, output);
+    assert.equal(result.status, 0, result.stderr);
+    const second = await readFile(output);
+    assert.equal(createHash("sha256").update(first).digest("hex"), createHash("sha256").update(second).digest("hex"));
+    assert.deepEqual(await readFile(source), data);
+  }
+  assert.deepEqual((await readdir(dist)).sort(), ["asset with spaces.wasm", "empty.txt"]);
+  assert.deepEqual((await readdir(generated)).sort(), ["asset with spaces.wasm.gz", "empty.txt.gz"]);
+});
+
+test("Zopfli Python CLI rejects invalid or non-reproducible output atomically", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "linkr-zopfli-failure-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = path.join(root, "source.txt");
+  const output = path.join(root, "output.gz");
+  await writeFile(source, "original source");
+  const cases = [
+    ["mtime", /mtime=0/],
+    ["mismatch", /does not match/],
+    ["unstable", /not reproducible/],
+    ["truncated", /failed/],
+    ["failure", /non-zero exit status 7/],
+  ];
+  for (const [mode, expected] of cases) {
+    await t.test(mode, async () => {
+      const executable = path.join(root, `zopfli-${mode}`);
+      await writeFile(executable, `#!/usr/bin/env python3
+import gzip, pathlib, sys
+assert sys.argv[1:3] == ["--i15", "-c"]
+source = pathlib.Path(sys.argv[3]).read_bytes()
+mode = ${JSON.stringify(mode)}
+if mode == "failure":
+    sys.stdout.buffer.write(b"partial gzip")
+    sys.exit(7)
+data = bytearray(gzip.compress(b"wrong" if mode == "mismatch" else source, mtime=0))
+if mode == "mtime":
+    data[4] = 1
+if mode == "unstable":
+    counter = pathlib.Path(__file__ + ".calls")
+    data[9] = 3 if counter.exists() else 255
+    counter.write_text("called")
+if mode == "truncated":
+    data = data[:10]
+sys.stdout.buffer.write(data)
+`);
+      await chmod(executable, 0o755);
+      await writeFile(output, "previous verified output");
+      const result = runZopfli(source, output, executable);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, expected);
+      assert.equal(await readFile(output, "utf8"), "previous verified output");
+      assert.equal((await readdir(root)).some((name) => name.endsWith(".tmp")), false);
+    });
+  }
+  const result = runZopfli(source, source);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /must not overwrite the source/);
+  assert.equal(await readFile(source, "utf8"), "original source");
 });
 
 test("Given an inherited or immutable source SHA, when the source gate runs, then it emits the effective SHA", async (t) => {
@@ -347,6 +549,7 @@ test("loads auxiliary workflows for action pin validation", () => {
   assert.ok(POLICY_FILES.includes(NATIVE_PACKAGES_WORKFLOW));
   assert.ok(POLICY_FILES.includes(NIX_PACKAGE));
   assert.ok(POLICY_FILES.includes(DESKTOP_ENTRY));
+  assert.ok(POLICY_FILES.includes(WEBUSB_UDEV_RULE));
 });
 
 test("rejects a Pages validation source SHA override", async () => {
@@ -511,6 +714,21 @@ test("requires CI and Makefile durable gate parity", async () => {
   assert.ok(result.failures.some((failure) => failure.code === "G12"));
 });
 
+test("pins the G14 status capacity even when firmware and HIL grow together", async () => {
+  const baseline = await repositoryContents();
+  let changed = mutation(
+    baseline,
+    "apps/radxa_linkr_debugger/src/linkr_debugger_http.c",
+    "#define LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ 6656U\n",
+    "#define LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ 6657U\n",
+  );
+  changed = mutationAll(changed, HIL_SPEC, "6656", "6657");
+  const result = checkRepositoryGateContents(changed);
+
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((failure) => failure.code === "G14"));
+});
+
 test("rejects every publication and branch-policy bypass", async (t) => {
   const baseline = await repositoryContents();
   const cases = [
@@ -553,9 +771,9 @@ test("rejects every publication and branch-policy bypass", async (t) => {
     ["English flake input", "docs/developer/build.md", '    agent-debugboard.url = "github:xzl01/agent-debugboard";\n', "", "G13"],
     ["Chinese flake input", "docs/developer/build.zh-CN.md", '    agent-debugboard.url = "github:xzl01/agent-debugboard";\n', "", "G13"],
     ["legacy import expression", "docs/developer/build.md", '        overlays = [ agent-debugboard.overlays.default ];\n', '        overlays = [ (import github:xzl01/agent-debugboard).overlays.default ];\n', "G13"],
-    ["status response wording", "docs/testing/hil-functional-test-spec.md", "验证 HTTP 响应 JSON 长度低于专用 6144 字节 status buffer（协议限制检查）：\n", "验证 HTTP 响应 JSON 长度低于专用 4096 字节 status buffer（协议限制检查）：\n", "G14"],
-    ["status response assertion", "docs/testing/hil-functional-test-spec.md", '[ "$LEN" -lt 6144 ] || { echo "status response must be below 6144 bytes"; exit 1; }\n', '[ "$LEN" -lt 4096 ] || { echo "status response must be below 4096 bytes"; exit 1; }\n', "G14"],
-    ["status buffer capacity", "apps/radxa_linkr_debugger/src/linkr_debugger_http.c", "#define LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ 6144U\n", "#define LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ 4096U\n", "G14"],
+    ["status response wording", "docs/testing/hil-functional-test-spec.md", "验证 HTTP 响应 JSON 长度低于专用 6656 字节 status buffer（协议限制检查）：\n", "验证 HTTP 响应 JSON 长度低于专用 6144 字节 status buffer（协议限制检查）：\n", "G14"],
+    ["status response assertion", "docs/testing/hil-functional-test-spec.md", '[ "$LEN" -lt 6656 ] || { echo "status response must be below 6656 bytes"; exit 1; }\n', '[ "$LEN" -lt 6144 ] || { echo "status response must be below 6144 bytes"; exit 1; }\n', "G14"],
+    ["status buffer capacity", "apps/radxa_linkr_debugger/src/linkr_debugger_http.c", "#define LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ 6656U\n", "#define LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ 6144U\n", "G14"],
     ["WS snapshot cadence", "docs/testing/hil-functional-test-spec.md", "const MAX_SNAPSHOTS = 1;\n", "const MAX_SNAPSHOTS = 3;\n", "G15"],
     ["WS state snapshot gate", "apps/radxa_linkr_debugger/src/linkr_debugger_ws.c", "if (events & LINKR_DEBUGGER_WS_EVENT_STATE) {\n", "if (events & LINKR_DEBUGGER_WS_EVENT_SAMPLE) {\n", "G15"],
     ["Web dependency registry", "web/package-lock.json", "https://registry.npmjs.org/react-grab/-/react-grab-0.1.50.tgz", "https://repo.huaweicloud.com/repository/npm/react-grab/-/react-grab-0.1.50.tgz", "G11"],
@@ -586,6 +804,17 @@ test("requires native packages without a desktop stack and allows the Nix deskto
     false,
   );
   const cases = [
+    ["WebUSB udev rule", WEBUSB_UDEV_RULE, 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2fe3", ATTR{idProduct}=="db01", TAG+="uaccess"', ""],
+    ["WebUSB udev device scope", WEBUSB_UDEV_RULE, 'ATTR{idProduct}=="db01", ', ""],
+    ["Debian CLI WebUSB udev rule", DEBIAN_RULES, "debian/radxa-linkr-debuggerctl/usr/lib/udev/rules.d/70-linkr-webusb.rules", "debian/radxa-linkr-debugger-firmware/usr/lib/udev/rules.d/70-linkr-webusb.rules"],
+    ["RPM CLI WebUSB udev rule", RPM_SPEC, "/usr/lib/udev/rules.d/70-linkr-webusb.rules", "/usr/share/udev/rules.d/70-linkr-webusb.rules", true],
+    ["Arch CLI WebUSB udev rule", PKGBUILD, "$pkgdir/usr/lib/udev/rules.d/70-linkr-webusb.rules", "$pkgdir/usr/share/udev/rules.d/70-linkr-webusb.rules"],
+    ["Nix WebUSB udev rule source", NIX_PACKAGE, "${../packaging/udev/70-linkr-webusb.rules}", "packaging/udev/70-linkr-webusb.rules"],
+    ["Nix WebUSB udev content verification", "flake.nix", '"${pkgs.diffutils}/bin/cmp" ${./packaging/udev/70-linkr-webusb.rules}', "true #"],
+    ["CI CLI WebUSB udev listing", NATIVE_PACKAGES_WORKFLOW, "            grep -q 'usr/lib/udev/rules.d/70-linkr-webusb.rules' \"$listing\"\n", ""],
+    ["CI firmware WebUSB udev exclusion", NATIVE_PACKAGES_WORKFLOW, "usr/lib/udev/rules.d/|web/", "web/"],
+    ["CI WebUSB udev content verification", NATIVE_PACKAGES_WORKFLOW, "sha256sum /work/app/packaging/udev/70-linkr-webusb.rules", "sha256sum /dev/null"],
+    ["CI Arch WebUSB udev content verification", NATIVE_PACKAGES_WORKFLOW, 'actual=$(sha256sum "$extract/usr/lib/udev/rules.d/70-linkr-webusb.rules" | cut -d" " -f1)', 'actual="$expected"'],
     ["Debian firmware package", DEBIAN_CONTROL, "Package: radxa-linkr-debugger-firmware", "Package: removed-firmware"],
     ["Debian combined UF2", DEBIAN_RULES, "radxa-linkr-debugger-rp2350.uf2", "zephyr.uf2", true],
     ["RPM firmware subpackage", RPM_SPEC, "%package -n radxa-linkr-debugger-firmware", "%package -n removed-firmware"],
@@ -665,15 +894,19 @@ test("rejects every firmware memory optimization contract regression", async (t)
   const baseline = await optimizedMemoryContents();
   const cases = [
     ["RAM linker registration", APP_CMAKE, "zephyr_linker_sources(RAM_SECTIONS SORT_KEY 0 sections-ram.ld)", "zephyr_linker_sources(SECTIONS sections-ram.ld)"],
+    ["flash image budget", ROM_SECTIONS, "ASSERT(_flash_used <= 0xCBFD8", "ASSERT(_flash_used <= 0xCBFD9"],
+    ["RAM image budget", RAM_SECTIONS, "ASSERT(_image_ram_size <= 0x7A000", "ASSERT(_image_ram_size <= 0x7A001"],
     ["pre-capture NOBITS section", RAM_SECTIONS, "SECTION_PROLOGUE(.bss.pre_capture, (NOLOAD),)", "SECTION_PROLOGUE(.bss.pre_capture, (),)"],
     ["Sigrok pre-capture linker section", RAM_SECTIONS, ".bss.pre_capture.sigrok_runtime", ".bss.pre_capture.other"],
     ["WS pre-capture linker section", RAM_SECTIONS, ".bss.pre_capture.ws_clients", ".bss.pre_capture.other"],
     ["pre-capture no-load group", RAM_SECTIONS, "GROUP_NOLOAD_LINK_IN(RAMABLE_REGION, RAMABLE_REGION)", "GROUP_LINK_IN(RAMABLE_REGION)"],
-    ["pre-capture size assertion", RAM_SECTIONS, "ASSERT(SIZEOF(.bss.pre_capture) == 0xDA40", "ASSERT(SIZEOF(.bss.pre_capture) == 0xDA41"],
+    ["pre-capture size assertion", RAM_SECTIONS, "ASSERT(SIZEOF(.bss.pre_capture) == 0xDA80", "ASSERT(SIZEOF(.bss.pre_capture) == 0xDA81"],
     ["pre-capture start assertion", RAM_SECTIONS, "ASSERT(__data_region_end <= 0x20010000", "ASSERT(__data_region_end <= 0x2000ffff"],
     ["generic BSS start assertion", RAM_SECTIONS, "ASSERT(__bss_start == 0x20010000", "ASSERT(__bss_start == 0x20010001"],
     ["generic BSS alignment assertion", RAM_SECTIONS, "(__bss_start & 0x7fff)", "(__bss_start & 0x3fff)"],
-    ["capture arena capacity", LOGIC_ANALYZER_DOC, "max(normal, burst)=148856 B", "max(normal, burst)=148855 B", true],
+    ["capture arena capacity", LOGIC_ANALYZER_DOC, "max(normal, burst)=144184 B", "max(normal, burst)=144183 B", true],
+    ["power capture state slice", CAPTURE_ARENA_HEADER, "#define LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_BYTES 136U", "#define LINKR_DEBUGGER_CAPTURE_ARENA_POWER_CAPTURE_BYTES 65672U"],
+    ["payload-only normal storage slice", CAPTURE_ARENA_HEADER, "#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 16480U", "#define LINKR_DEBUGGER_CAPTURE_ARENA_SIGROK_WS_POOL_BYTES 16624U"],
     ["capture arena alignment", CAPTURE_ARENA_HEADER, "#define LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN 32768U", "#define LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN 16384U"],
     ["capture arena alignment declaration", CAPTURE_ARENA_SOURCE, "__aligned(LINKR_DEBUGGER_CAPTURE_ARENA_ALIGN)", ""],
     ["RX packet pool", PRJ_CONFIG, "CONFIG_NET_PKT_RX_COUNT=16", "CONFIG_NET_PKT_RX_COUNT=15"],
@@ -681,9 +914,9 @@ test("rejects every firmware memory optimization contract regression", async (t)
     ["RX net buffer", PRJ_CONFIG, "CONFIG_NET_BUF_RX_COUNT=64", "CONFIG_NET_BUF_RX_COUNT=63"],
     ["TX net buffer", PRJ_CONFIG, "CONFIG_NET_BUF_TX_COUNT=64", "CONFIG_NET_BUF_TX_COUNT=63"],
     ["heap size", PRJ_CONFIG, "CONFIG_HEAP_MEM_POOL_SIZE=49152", "CONFIG_HEAP_MEM_POOL_SIZE=49151"],
-    ["socket-service stack", PRJ_CONFIG, "CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE=2400", "CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE=2399"],
+    ["socket-service stack", PRJ_CONFIG, "CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE=4096", "CONFIG_NET_SOCKETS_SERVICE_STACK_SIZE=4095"],
     ["IPv6 disablement", PRJ_CONFIG, "CONFIG_NET_IPV6=n", "CONFIG_NET_IPV6=y"],
-    ["I2C disablement", PRJ_CONFIG, "CONFIG_I2C=n", "CONFIG_I2C=y"],
+    ["I2C enablement", PRJ_CONFIG, "CONFIG_I2C=y", "CONFIG_I2C=n"],
     ["SPI disablement", PRJ_CONFIG, "CONFIG_SPI=n", "CONFIG_SPI=y"],
     ["main stack", PRJ_CONFIG, "CONFIG_MAIN_STACK_SIZE=2048", "CONFIG_MAIN_STACK_SIZE=2049"],
     ["WS client capacity", WS_HEADER, "#define LINKR_DEBUGGER_WS_MAX_CLIENTS 4", "#define LINKR_DEBUGGER_WS_MAX_CLIENTS 3"],
@@ -705,7 +938,13 @@ test("rejects every firmware memory optimization contract regression", async (t)
     ["Sigrok sequence restore", SIGROK_SOURCE, "linkr_debugger_sigrok_linkr_runtime.next_sequence_id = 1U", "linkr_debugger_sigrok_linkr_runtime.next_sequence_id = 0U"],
     ["Sigrok server stack", SIGROK_SOURCE, "static K_THREAD_STACK_DEFINE(server_stack, 2048U)", "static K_THREAD_STACK_DEFINE(server_stack, 2049U)"],
     ["WS pre-capture placement", WS_SOURCE, "Z_GENERIC_SECTION(.bss.pre_capture.ws_clients)", "__attribute__((section(\".bss.pre_capture.ws_clients\")))"],
-    ["WS clients size", WS_SOURCE, "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28704U)", "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28703U)"],
+    ["WS clients size", WS_SOURCE, "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28768U)", "BUILD_ASSERT(sizeof(linkr_debugger_ws_clients) == 28767U)"],
+    ["WS sidecar placement", WS_SOURCE, "linkr_debugger_ws_client_sidecars[LINKR_DEBUGGER_WS_SIDECAR_COUNT];", "linkr_debugger_ws_client_sidecars[LINKR_DEBUGGER_WS_SIDECAR_COUNT] Z_GENERIC_SECTION(.bss.pre_capture.ws_clients);"],
+    ["WS sidecar ARM slot size", WS_SOURCE, "sizeof(struct linkr_debugger_ws_client_sidecar) == 1096U", "sizeof(struct linkr_debugger_ws_client_sidecar) == 1097U"],
+    ["WS sidecar ARM array size", WS_SOURCE, "sizeof(linkr_debugger_ws_client_sidecars) == 4384U", "sizeof(linkr_debugger_ws_client_sidecars) == 4385U"],
+    ["WS sidecar zeroing", WS_SOURCE, "memset(linkr_debugger_ws_client_sidecars, 0,", "memset(linkr_debugger_ws_client_sidecars, 0xff,"],
+    ["WS sidecar state excluded from pre-capture client", WS_SOURCE, "\tuint64_t sequence;\n\tint64_t session_created_ms;", "\tuint64_t sequence;\n\tenum linkr_debugger_ws_stream_mode stream_mode;\n\tint64_t session_created_ms;"],
+    ["WS sidecar slot bounds assertion", WS_SOURCE, "__ASSERT_NO_MSG(client->slot < LINKR_DEBUGGER_WS_SIDECAR_COUNT);", "(void)client->slot;"],
     ["WS client zeroing", WS_SOURCE, "memset(linkr_debugger_ws_clients, 0, sizeof(linkr_debugger_ws_clients))", ""],
     ["ADC sampler stack", WS_SOURCE, "static K_THREAD_STACK_DEFINE(linkr_debugger_adc_sampler_stack, 2048)", "static K_THREAD_STACK_DEFINE(linkr_debugger_adc_sampler_stack, 2049)"],
     ["logic analyzer ring stacks", LOGIC_ANALYZER_SOURCE, "#define LINKR_DEBUGGER_LA_STREAM_THREAD_STACK_SIZE 2048U", "#define LINKR_DEBUGGER_LA_STREAM_THREAD_STACK_SIZE 2049U"],

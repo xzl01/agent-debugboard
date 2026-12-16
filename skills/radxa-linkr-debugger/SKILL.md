@@ -17,7 +17,9 @@ describe changing, constructing, validating, or publishing Linkr itself.
 The board exposes its control API through USB NCM at:
 
 ```sh
-BOARD_URL="${BOARD_URL:-http://172.29.203.1}"
+# The board is .1 of the host NCM /30; read it from the CDC shell `ip`
+# command or set it explicitly.
+: "${BOARD_URL:?set BOARD_URL to http://<board-ip> (host NCM /30 address minus one)}"
 ```
 
 It also exposes an embedded dashboard at `$BOARD_URL/` and a USB CDC ACM shell.
@@ -53,6 +55,8 @@ GPIO mutation. Use the explicit workflow in this runbook for those actions.
   Enumerate the current firmware response instead.
 - Prefer target software reboot or OpenOCD reset before power-cycling. A power
   cycle is a destructive hard-restart fallback.
+- `reboot` is a normal cold restart; `bootloader` is ROM BOOTSEL. Never
+  substitute one for the other.
 - `5V_FIN` is a source input, not a controllable power output.
 
 ## First Checks
@@ -128,7 +132,8 @@ Treat `serial_cursor_expired` and `serial_cursor_ahead` as reset boundaries.
 Inspect the returned earliest or latest cursor and the surrounding target output
 before resuming. Do not re-read an old cursor until its output happens to match
 an expected string.
-
+## Target Serial J4
+J4 on GP10/GP11 is the product target console, separate from the legacy MCP `linkr_serial_*` CH347 `uart0`/`uart1` broker. Raw HTTP only reads `GET /api/v1/serial/j4` and changes line coding through `PUT /api/v1/serial/j4/config`: send the complete tuple plus the current `expected_generation`, then poll status; stale generation is 409, baud is 4800-3000000 (default 115200; choose 1500000 for a Rockchip console using that rate), data bits 5-8, parity none/odd/even, stop bits 1/2, flow control none. UART bytes never use raw HTTP: subscribe a live session to `{"type":"subscribe","topic":"serial.j4"}` for binary WebSocket writes of at most 480 bytes, use raw TCP `5555` for up to two binary-transparent clients, or use CDC ACM4 and identify the interface rather than assuming `/dev/ttyACM*`. Every sink has its own cursor and drops; inspect `sink_count`, `queue`, and counters after use. Accepted baud does not guarantee sustained lossless throughput. J4 is multiwriter, `serial_write_accepted` is admission while `serial_write_complete` is wire completion or failure, and failed writes are not replayable. Keep 5555 for J4 and 5556 for logic analysis. See [HTTP API](../../docs/user/api.md#j4-target-serial) and [Serial Broker](../../docs/reference/serial-broker.md).
 ### MCP Recovery
 
 For a read-only `host_temporarily_unavailable` result, honor
@@ -160,6 +165,7 @@ curl --fail-with-body -sS -X PUT -H 'Content-Type: application/json' \
 ```
 
 The optional CLI provides the same board operations plus `doctor` and a TUI:
+Without an explicit URL or `LINKR_BOARD_URL`, it selects only a unique verified device (`discover` lists devices) and passes that URL to Tray; an existing Host on another URL is not switched automatically—check for other clients, then quit and relaunch it explicitly.
 
 ```sh
 radxa-linkr-debuggerctl --json doctor
@@ -229,19 +235,24 @@ curl --fail-with-body -sS -X PUT -H 'Content-Type: application/json' \
   "$BOARD_URL/api/v1/power/5v_out"
 ```
 
+On current x1.2 firmware, `5v_usb_hub` and `5v_otg` are child rails of `vdd_5v`.
+Enabling a child can enable the parent first; disabling the parent disables both
+children and clears OTG desired state. Enabling the parent alone does not enable
+either child. Both children boot off. The OTG port is backfeed-capable: off does
+not prove externally supplied VBUS is absent. Inspect parent and both children
+after a user-approved change.
+
 Do not use a fixed rail list as a target contract. Firmware may advertise a
 different catalog, state, or confirmation requirement.
 
-## Switch Routes And VIN
+## Switch Routes
 
 Read the switch catalog and the selected switch before changing a route:
 
 ```sh
 curl -fsS "$BOARD_URL/api/v1/switch"
 curl -fsS "$BOARD_URL/api/v1/switch/sd"
-curl -fsS "$BOARD_URL/api/v1/switch/usb"
 curl -fsS "$BOARD_URL/api/v1/switch/tf_wp"
-curl -fsS "$BOARD_URL/api/v1/switch/vin"
 ```
 
 Examples use only values returned by current firmware. Do not reuse them until
@@ -253,40 +264,17 @@ curl --fail-with-body -sS -X PUT -H 'Content-Type: application/json' \
   "$BOARD_URL/api/v1/switch/sd"
 
 curl --fail-with-body -sS -X PUT -H 'Content-Type: application/json' \
-  --data '{"route":"target"}' \
-  "$BOARD_URL/api/v1/switch/usb"
+  --data '{"route":"protected"}' \
+  "$BOARD_URL/api/v1/switch/tf_wp"
 ```
 
-Changing `switch usb` can affect the `vdd_5v` USB-hub domain. The firmware
-owns this relationship and its boot state; inspect current status after a
-user-approved route change rather than forcing a host-side default.
+Current x1.2 firmware advertises the `sd` and `tf_wp` switches. `vdd_5v` is an
+independent power output and does not follow switch-route changes. The firmware
+owns the catalog, accepted routes, and boot state; inspect current status after
+a user-approved route change rather than forcing a host-side default.
 
 `switch tf_wp` affects write protection as interpreted by the reader. A route
 change can require card reattachment before the reader observes it.
-
-### VIN Safety
-
-VIN defaults to `3.3v`. Selecting `1.8v` is side-effectful and can damage an
-incompatible target. Before requesting it:
-
-1. Confirm the target VIO supports the requested voltage.
-2. Prepare physical measurement of the target VIO pin.
-3. Obtain an explicit approval for the exact voltage transition.
-
-Restore the safe default when the target session no longer requires 1.8 V:
-
-```sh
-curl --fail-with-body -sS -X PUT -H 'Content-Type: application/json' \
-  --data '{"route":"3.3v"}' \
-  "$BOARD_URL/api/v1/switch/vin"
-```
-
-If only CDC ACM remains, use:
-
-```text
-linkr-debugger:~$ vin get
-linkr-debugger:~$ vin set 3.3v
-```
 
 ## Safe GPIO
 
@@ -297,10 +285,12 @@ curl -fsS "$BOARD_URL/api/v1/gpio"
 curl -fsS "$BOARD_URL/api/v1/gpio/GP13"
 ```
 
-Only use output-capable entries advertised by firmware. The usual G3 safe
-surface includes `GP7` through `GP20`, but the live catalog is authoritative.
-`GP29` is owned by `adc3` on this firmware and is input-only; do not retry an
-output request that firmware rejects.
+Only use output-capable entries advertised by firmware. The x1.2 safe
+surface is `GP7`-`GP9`, `GP12`-`GP18`, and input-only `GP29`; `GP10`/`GP11`
+are the J4 UART, `GP19` is the CH224A PD strap, and `GP20`/`GP21` are the
+PIO I2C bus on J8 (GP20=SCL, GP21=SDA, not GPIO controls), so the live catalog remains
+authoritative. `GP29` is owned by `adc3` on this firmware and is input-only;
+do not retry an output request that firmware rejects.
 
 After confirmation, request the intended direction and value:
 
@@ -348,8 +338,15 @@ curl -fsS "$BOARD_URL/api/v1/adc/read?channel=5v_out"
 curl -fsS "$BOARD_URL/api/v1/adc/read?channel=adc3"
 ```
 
-Treat firmware values and channel metadata as authoritative. `adc3` reports
-GP29 voltage; it is not a controllable current output.
+Treat firmware values and channel metadata as authoritative. `adc0` has
+`role:"pd_input"`; its canonical value is source-side DC20V reconstructed from
+the Device Tree divider, while `raw`/`mv` remain pad diagnostics. ADC1-3 have
+`role:"native"` and report pad voltage. Never multiply `raw`/`mv` by `115/15`
+or apply a host calibration table. ADC0 accuracy is uncalibrated and about 2%.
+`adc3` reports GP29 pad voltage; it is not a controllable current output.
+`5v_usb_hub` has no INA226 channel, so do not substitute another rail's reading
+for it or report a fabricated measurement. See the
+[ADC telemetry contract](../../docs/reference/adc-telemetry.md).
 
 Use the [Power Analyzer guide](../../docs/user/power-analyzer.md) for recorded
 current workflows. Use the [Logic Analyzer guide](../../docs/user/logic-analyzer.md)
@@ -358,6 +355,12 @@ only when a protocol limit or transport response needs interpretation.
 
 Do not start concurrent capture transports without first checking the current
 capture state. A capture or OTA activity can make other mutations busy.
+
+Before capture, inspect GPIO state across the full physical sampling lane, not
+only the displayed channels. Release conflicting outputs to input only after
+the operator approves the exact pins; otherwise capture is refused. Do not
+automatically switch pin directions to seize resources. Stop capture and wait
+for cleanup before requesting either input or output changes on those GPIOs.
 
 ## Persistent Configuration
 
@@ -430,50 +433,52 @@ Use the canonical contract for snapshot semantics. The snapshot lives under
 `config clear` removes the snapshot only.
 
 ## Firmware Tasks
-
 Firmware owns two task sources:
 
-- An immutable built-in catalog at `GET /api/v1/tasks/catalog`.
-- Explicitly stored task blobs at `GET`, `PUT`, and `DELETE /api/v1/tasks`.
+- an immutable built-in catalog at `GET /api/v1/tasks/catalog`;
+- a four-slot task-v2 store described by `GET /api/v1/tasks` and read as exact
+  IR from `GET /api/v1/tasks/ir`.
 
 Read both sources before selecting a task:
-
 ```sh
 curl -fsS "$BOARD_URL/api/v1/tasks/catalog"
 curl -fsS "$BOARD_URL/api/v1/tasks"
+curl -fsS "$BOARD_URL/api/v1/tasks/ir" -o /tmp/linkr-tasks.ir
 radxa-linkr-debuggerctl task list
 ```
-
 Built-ins and stored tasks remain separate. A catalog failure must fail closed
 for a requested built-in; never fall back to a stored task with the same ID.
 Stored tasks are inert until an operator explicitly runs one. Firmware does not
 run, replay, or seed task sequences at boot.
 
-Use the CLI to store, run, or clear an explicit task sequence:
-
+Use the CLI to list, store, import/export, delete, clear, or run tasks:
 ```sh
+radxa-linkr-debuggerctl task list
 radxa-linkr-debuggerctl task store my-task.ndjson my-task-id
+radxa-linkr-debuggerctl task import all-tasks.ndjson
+radxa-linkr-debuggerctl task export all-tasks.ndjson
+radxa-linkr-debuggerctl task source my-task-id my-task.source.ndjson
+radxa-linkr-debuggerctl task delete my-task-id
+radxa-linkr-debuggerctl task clear
 radxa-linkr-debuggerctl task run builtin/maskrom/12v_out --confirm
 radxa-linkr-debuggerctl task run my-task-id --confirm
-radxa-linkr-debuggerctl task clear
 ```
+`task store` writes the compiled one-task IR without a source payload, so the
+board task is IR-only. Use the Web workflow editor when board-backed lossless
+source is required. `task source` fails with `task_source_absent` for IR-only
+tasks. Task IR import/export and workflow import/export are different
+operations; do not treat IR as editable workflow source.
+
+Task writes use only the binary `POST /api/v1/tasks/mutations` with expected
+revision/catalog. There is no task blob upload or per-ID write/delete route.
+The canonical wire, source/IR limits, and conflict/error rules are in the
+[HTTP API](../../docs/user/api.md#tasks-firmware-catalog-and-task-v2-storage).
 
 `task run` dispatches ordinary control requests in order. `wait_ms` is client
 timing metadata and is not sent to the board. A failed built-in stops its main
 sequence and attempts only catalog-declared cleanup. Inspect both diagnostics,
 then inspect and restore the selected rail through ordinary APIs. Do not invent
 cleanup or replay a failed task.
-
-With CDC ACM only, use the intentionally limited task surface:
-
-```text
-linkr-debugger:~$ task show
-linkr-debugger:~$ task clear
-```
-
-There are no CDC task boot, default, run, or replay commands. The complete task
-wire contract is in the [HTTP API](../../docs/user/api.md) and
-[CLI guide](../../docs/user/cli.md).
 
 ## OTA Firmware Update
 
@@ -523,6 +528,39 @@ rollback is a substitute for retaining a physical ROM BOOTSEL recovery path.
 The OTA endpoint has no signature, authentication, secure-boot, or
 anti-rollback protection. USB NCM access is sufficient to submit an image.
 Keep the board and its USB connection physically controlled during this action.
+
+## Normal Restart And Physical BOOTSEL
+
+`reboot` and `bootloader` are separate operations. Never treat them as aliases.
+
+Request a normal cold restart when the board is reachable and the target does
+not need ROM BOOTSEL:
+
+```sh
+curl --fail-with-body -sS -X POST "$BOARD_URL/api/v1/reboot"
+```
+
+Firmware restarts 250 ms after the response and returns to normal operation.
+The reboot action itself never requests ROM BOOTSEL and never enumerates as
+`RPI-RP2`; holding the physical BOOTSEL button across that reset is a separate
+ROM behavior. A rail not restored by a saved v1 configuration snapshot returns
+to its boot-off default; `vdd_5v` is independent and returns to its boot-off
+default. Re-establish and verify any rail or PD setup after the board returns.
+
+The physical BOOTSEL button has its own semantics:
+
+- Hold it for 3 seconds while firmware runs, then release: normal cold restart.
+- Short press: no action.
+- Keep holding without releasing: no reset.
+- Hold it during power-on or reset: the RP2350 ROM samples it and enters ROM
+  BOOTSEL.
+
+The button is serviced by a firmware thread. A completely wedged core cannot
+run that thread, so a long press is not a recovery path for a full hang. The
+hardware watchdog remains the fallback; a normal watchdog reset enters ROM
+BOOTSEL through the recovery marker, while an OTA test-marker reset is handled
+by MCUboot rollback. Do not describe a successful long-press restart as
+`bootloader`, and do not use `bootloader` merely to restart the board.
 
 ## ROM BOOTSEL Recovery
 
@@ -595,7 +633,7 @@ If the normal HTTP path fails, work through the fallback order:
 1. Check that USB NCM has enumerated and that `$BOARD_URL/api/v1/status` is
    reachable.
 2. Use a supported MCP or CLI `doctor` read if the host adapter is present.
-3. Use the CDC ACM shell for status, configuration, task visibility, VIN, or
+3. Use the CDC ACM shell for status, configuration, task visibility, or
    BOOTSEL actions that it exposes.
 4. Enter ROM BOOTSEL through a confirmed physical recovery path when the board
    cannot resume normal control-plane operation.
@@ -646,6 +684,8 @@ For adapter setup and target-specific detail, use the
   for snapshot semantics.
 - [ADC Telemetry](../../docs/reference/adc-telemetry.md) for channel ownership
   and wire details.
+- [x1.2 Hardware and BSP](../../docs/reference/hardware-x1.2.md) for board
+  rails, INA226, PIO I2C, J4 UART, and the flash/partition model.
 
 ## Final Safety Checklist
 
@@ -656,4 +696,5 @@ For adapter setup and target-specific detail, use the
 - Keep stored tasks inert until explicitly run, and do not invent task cleanup.
 - Use only `radxa-linkr-debugger-rp2350-ota.bin`-style MCUboot binaries for OTA.
 - Use only `radxa-linkr-debugger-rp2350.uf2` for ROM BOOTSEL.
+- Keep `reboot` (normal cold restart) and `bootloader` (ROM BOOTSEL) separate.
 - Retain physical recovery access while operating OTA or BOOTSEL.

@@ -1,11 +1,18 @@
-import { act } from "react";
+import { act, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SerialAutomationHandle } from "./SerialCard";
-import { StartupPowerAnalysis } from "./StartupPowerAnalysis";
+import { StartupPowerAnalysis as StartupPowerAnalysisView } from "./StartupPowerAnalysis";
+import { PowerRailCatalogProvider } from "./PowerRailCatalog";
+import { x12PowerFixture } from "@/lib/power.testFixtures";
 import { PowerAnalysisWorkspace } from "./PowerAnalysisWorkspace";
+import { j4ReadySnapshot } from "@/lib/j4Serial.testFixtures";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+function StartupPowerAnalysis(props: ComponentProps<typeof StartupPowerAnalysisView>) {
+  return <PowerRailCatalogProvider outputs={props.outputs} readings={x12PowerFixture().readings}><StartupPowerAnalysisView {...props} /></PowerRailCatalogProvider>;
+}
 
 vi.mock("@/lib/i18n", () => ({
   useI18n: () => ({ t: (key: string) => key }),
@@ -18,12 +25,27 @@ describe("StartupPowerAnalysis workspace", () => {
     vi.restoreAllMocks();
   });
 
+  it("only power-cycles outputs with a current descriptor and never defaults to an uninstrumented output", () => {
+    const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
+    const fixture = x12PowerFixture();
+    const setPower = vi.fn(async () => {});
+    act(() => root.render(<StartupPowerAnalysis outputs={fixture.outputs} captures={[]} captureState="idle" serialRef={{ current: null }}
+      onSetPower={setPower} onReadPower={vi.fn(async () => ({ state: "on", currentUa: 0 }))} onArmCapture={vi.fn(async () => {})}
+      onStopCapture={vi.fn()} onCancelCapture={vi.fn()} taskControl={{ owner: null, acquire: () => true, release: vi.fn() }} />));
+    const source = host.querySelector("select")!;
+    expect([...source.options].map((option) => option.value)).toEqual(fixture.readings.filter((reading) => reading.kind === "current").map((reading) => reading.name));
+    expect(source.querySelector('option[value="5v_usb_hub"]')).toBeNull();
+    expect(setPower).not.toHaveBeenCalled();
+    act(() => root.unmount()); host.remove();
+  });
+
   it("exposes live capture and startup analysis as explicit sibling modes", () => {
     const host = document.createElement("div");
     document.body.append(host);
     const root = createRoot(host);
     const serialRef = {
       current: {
+        getState: () => j4ReadySnapshot({ phase: "disconnected" }),
         isConnected: () => false,
         connectedChannels: () => [],
         clear: vi.fn(),
@@ -73,6 +95,7 @@ describe("StartupPowerAnalysis workspace", () => {
     const root = createRoot(host);
     const serialRef = {
       current: {
+        getState: () => j4ReadySnapshot({ phase: "disconnected" }),
         isConnected: () => false,
         connectedChannels: () => [],
         clear: vi.fn(),
@@ -124,10 +147,12 @@ describe("StartupPowerAnalysis workspace", () => {
     const onCancelCapture = vi.fn();
     const release = vi.fn();
     const setAutomationActive = vi.fn();
+    const getSerialState = vi.fn(j4ReadySnapshot);
     const serialRef = {
       current: {
+        getState: getSerialState,
         isConnected: () => true,
-        connectedChannels: () => ["uart0" as const],
+        connectedChannels: () => ["j4" as const],
         clear: vi.fn(),
         write: vi.fn(() => Promise.resolve()),
         setAutomationActive,
@@ -153,8 +178,12 @@ describe("StartupPowerAnalysis workspace", () => {
 
     const start = [...host.querySelectorAll("button")].find((item) => item.textContent?.includes("startup.start"));
     expect(start).toBeDefined();
+    getSerialState.mockReturnValueOnce(j4ReadySnapshot({ configuring: true }));
     act(() => start?.click());
-    expect(setAutomationActive).toHaveBeenCalledWith(true, "uart0");
+    expect(onSetPower).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("test.error.serialNotReady");
+    act(() => start?.click());
+    expect(setAutomationActive).toHaveBeenCalledWith(true, "j4");
 
     act(() => root.render(render("recording")));
     act(() => root.unmount());
@@ -167,7 +196,7 @@ describe("StartupPowerAnalysis workspace", () => {
       resolvePowerOff();
       await Promise.resolve();
     });
-    expect(setAutomationActive).toHaveBeenLastCalledWith(false, "uart0");
+    expect(setAutomationActive).toHaveBeenLastCalledWith(false, "j4");
     expect(release).toHaveBeenCalledWith("startup");
   });
 
@@ -177,6 +206,7 @@ describe("StartupPowerAnalysis workspace", () => {
     const root = createRoot(host);
     const serialRef = {
       current: {
+        getState: () => j4ReadySnapshot({ phase: "disconnected" }),
         isConnected: () => false,
         connectedChannels: () => [],
         clear: vi.fn(),

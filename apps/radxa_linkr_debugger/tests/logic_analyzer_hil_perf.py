@@ -4,6 +4,12 @@
 This runner measures the host-observed behavior of the current firmware.  It
 does not infer the hardware samplerate from transport throughput: receive rates
 reported here are only effective host receive rates for the selected transport.
+
+Live runs require an authorized, connected board and the prerequisites in
+docs/testing/hil-functional-test-spec.md. After each startup/reboot/flash, enable
+5v_out as the first hardware mutation, then request fixed PD 20 V and verify
+valid INA226 voltage/current data before running the matrix. Mapping/trigger
+cases additionally require their declared physical fixture.
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import argparse
 import errno
 import importlib
 import json
+import os
 import threading
 import socket
 import struct
@@ -29,6 +36,7 @@ SIGROK_MAGIC = 0x72
 SIGROK_PROTOCOL_VERSION = 2
 SIGROK_HEADER_BYTES = 9
 SIGROK_DATA_META_BYTES = 8
+SIGROK_MAX_SAMPLE_PAYLOAD_BYTES = 4096
 SIGROK_SAMPLE_INDEX_MODULO = 1 << 24
 SIGROK_SAMPLE_INDEX_MASK = SIGROK_SAMPLE_INDEX_MODULO - 1
 COMPRESSION_NONE = 0
@@ -38,6 +46,7 @@ COMPRESSION_BIT_PACK_RLE = 3
 COMPRESSION_SINGLE_BITS = 4
 COMPRESSION_SINGLE_BITS_RLE = 5
 COMPRESSION_PACKED_PALETTE2 = 6
+COMPRESSION_DENSE_BITS = 7
 
 FRAME_HELLO_REQ = 0x01
 FRAME_HELLO_RESP = 0x02
@@ -82,29 +91,43 @@ WIDE11_MAPPING_TRIGGER_CHANNEL = 0
 WIDE11_MAPPING_TRIGGER_TYPE = TRIGGER_RISING
 WIDE11_MAPPING_DEFAULT_HOLD_SAMPLES = 64
 WIDE11_MAPPING_DEFAULT_CHECK_SAMPLES = 8192
-WIDE11_MAPPING_OBSERVED_BITS = (0, 1, 8, 10)
-WIDE11_MAPPING_NIBBLE_TO_SAMPLE_BITS = (0, 1, 8, 10)
-WIDE11_MAPPING_LOW_OTHERS_ZERO_MASK = 0x07FE
+WIDE11_MAPPING_OBSERVED_BITS = (0, 1, 8)
+WIDE11_MAPPING_NIBBLE_TO_SAMPLE_BITS = (0, 1, 8)
+WIDE11_MAPPING_PATTERN_MASK = 0x0103
+# The reduced profile leaves other lanes unconnected; none has an expected-low gate.
+WIDE11_MAPPING_LOW_OTHERS_ZERO_MASK = 0x0000
 WIDE11_MAPPING_GP10_UART_DEFAULT_STIMULUS = "UUUUUUUU"
 WIDE11_MAPPING_GP10_UART_DEFAULT_DEVICE = "/dev/ttyACM1"
 WIDE11_MAPPING_GP10_UART_DEFAULT_BAUD = 115200
-WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES = (0x1, 0x3, 0x2, 0x6, 0x4, 0xC, 0x8, 0x9, 0xB, 0xF, 0x5, 0xD, 0x0, 0xA, 0x2, 0x1)
+WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES = (0x1, 0x3, 0x2, 0x6, 0x4, 0x5, 0x7, 0x0)
 UART_STIMULUS_BUSY_RETRY_WINDOW_S = 5.0
 UART_STIMULUS_BUSY_RETRY_SLEEP_S = 0.05
 WIDE11_MAPPING_PHYSICAL_PREREQUISITE = (
     "External 3.3V-compatible pattern generator required: connect generator D0->GP10 "
-    "(captured bit0 and trigger channel 0), D1->GP11 (bit1), D2->GP18 (bit8), "
-    "D3->GP20 (bit10), and generator ground to Linkr Debugger ground. "
-    "Hold the initial idle state with GP10 low before arming, then emit the declared "
-    "repeating nibble pattern with each nibble held for --wide11-map-hold-samples "
-    "100MHz sample ticks. Do not use HTTP safe-GPIO outputs as stimulus: WIDE11 PIO "
-    "preparation configures GP10-GP20 as inputs for capture."
+    "(captured bit0 and trigger channel 0), D1->GP11 (bit1), D2->GP18 (bit8) through "
+    "at least 1k series resistors, "
+    "and generator ground to Linkr Debugger ground. Leave GP19 (CH224A strap) "
+    "and GP20 (PIO I2C SCL read-only tap) unconnected; never drive or pull them low. "
+    "Keep the generator high-impedance until the capture START response, then emit the declared "
+    "repeating 3-bit pattern (0..0x7) with each value held for --wide11-map-hold-samples "
+    "100MHz sample ticks, and return all outputs high-impedance before STOP/automatic cleanup "
+    "can restore UART1 on GP10/GP11. The series resistors are mandatory protection if handoff "
+    "timing is imperfect. Do not use HTTP safe-GPIO outputs as stimulus: WIDE11 PIO "
+    "preparation takes over the driven pins as inputs, but must leave the "
+    "GP20/GP21 PIO0 I2C mux and direction unchanged."
 )
 WIDE11_MAPPING_GP10_UART_PREREQUISITE = (
-    "Reduced single-wire setup: connect /dev/ttyACM1 TX to GP10 and share ground; "
-    "leave GP11-GP20 externally low. This validates only GP10 DATA bit0 activity "
-    "and absence of high/crosstalk on bits1..10. It does not validate independent "
-    "high-state mapping for GP11-GP20."
+    "Reduced single-wire setup: connect /dev/ttyACM1 TX to GP10 through at least a 1k "
+    "series resistor and share ground; "
+    "leave GP11-GP20 unconnected, especially GP19 (CH224A strap) and GP20 "
+    "(PIO I2C SCL read-only tap). This validates only GP10 DATA bit0 activity, "
+    "not independent high-state mapping or fixed-low levels for other lanes."
+)
+WIDE11_MAPPING_READ_ONLY_CHECKS = (
+    "Verify the fixture never drives GP19 or GP20 and leaves both high-impedance",
+    "Verify capture leaves GP20=SCL/GP21=SDA PIO0 mux and direction unchanged",
+    "Correlate GP20 transitions and the documented fixture's externally pulled idle-high level with successful board-owned I2C traffic; unknown/static levels are not a dynamic mapping pass",
+    "Verify GP19 remains at its board-owned strap level without fixture contention",
 )
 WIDE11_BURST_EXPECTED_DATA_FRAMES = 98
 TELEMETRY_ISOLATION_DEFAULT_RATE_HZ = 100
@@ -121,6 +144,9 @@ EVENT_ERROR = 6
 TERMINAL_REASON_SERVER_STOPPED = "server_stopped"
 TERMINAL_REASON_SERVER_OVERRUN = "server_overrun"
 TERMINAL_REASON_SERVER_ERROR = "server_error"
+ADC_CURRENT_CHANNEL_COUNT = 4
+ADC_MAX_BATCH_SAMPLES = 18
+ADC_CURRENT_MASK = (1 << ADC_CURRENT_CHANNEL_COUNT) - 1
 
 TRIGGER_NAMES = {
     TRIGGER_NONE: "none",
@@ -144,6 +170,27 @@ MODE_CASES = {
     "FAST8_SPARSE_GP10_GP13_GP17": ModeCase(mode_id=MODE_FAST8, mask=MASK_FAST8_SPARSE_GP10_GP13_GP17, pins=[10, 13, 17], sample_bytes=1),
     "WIDE11": ModeCase(mode_id=MODE_WIDE11, mask=MASK_WIDE11, pins=list(range(10, 21)), sample_bytes=2),
 }
+
+
+@dataclass(frozen=True)
+class AdcDescriptor:
+    name: str
+    signal: str
+    kind: str
+    http_unit: str
+    compact_unit: str
+
+
+ADC_DESCRIPTORS = (
+    AdcDescriptor("5v_out", "INA226_5V", "current", "A", "uA"),
+    AdcDescriptor("12v_out", "INA226_12V", "current", "A", "uA"),
+    AdcDescriptor("20v_out", "INA226_20V", "current", "A", "uA"),
+    AdcDescriptor("vdd_5v", "INA226_VDD_5V", "current", "A", "uA"),
+    AdcDescriptor("adc0", "GPIO26_ADC0", "voltage", "V", "uV"),
+    AdcDescriptor("adc1", "GPIO27_ADC1", "voltage", "V", "uV"),
+    AdcDescriptor("adc2", "GPIO28_ADC2", "voltage", "V", "uV"),
+    AdcDescriptor("adc3", "GPIO29_ADC3", "voltage", "V", "uV"),
+)
 
 
 @dataclass(frozen=True)
@@ -330,9 +377,9 @@ def parse_csv_nibbles(value: str) -> list[int]:
     nibbles = parse_csv_ints(value)
     if not nibbles:
         raise ValueError("at least one WIDE11 mapping pattern nibble is required")
-    invalid = [nibble for nibble in nibbles if not 0 <= nibble <= 0xF]
+    invalid = [nibble for nibble in nibbles if not 0 <= nibble <= 0x7]
     if invalid:
-        raise ValueError(f"WIDE11 mapping pattern nibbles must be 0..0xf: {invalid}")
+        raise ValueError(f"WIDE11 mapping pattern values must be 0..0x7 (GP10/GP11/GP18 only): {invalid}")
     return nibbles
 
 
@@ -349,8 +396,8 @@ def parse_csv_trigger_types(value: str) -> list[int]:
 
 
 def wide11_mapping_nibble_to_sample(nibble: int) -> int:
-    if not 0 <= nibble <= 0xF:
-        raise ValueError("WIDE11 mapping nibble must be 0..0xf")
+    if not 0 <= nibble <= 0x7:
+        raise ValueError("WIDE11 mapping value must be 0..0x7 (GP10/GP11/GP18 only)")
     sample = 0
     for nibble_bit, sample_bit in enumerate(WIDE11_MAPPING_NIBBLE_TO_SAMPLE_BITS):
         if (nibble & (1 << nibble_bit)) != 0:
@@ -373,6 +420,28 @@ def decode_wide11_sample_words(sample_payload: bytes) -> list[int]:
     return [sample_payload[offset] | (sample_payload[offset + 1] << 8) for offset in range(0, len(sample_payload), 2)]
 
 
+def wide11_read_only_tap_observations(samples: list[int]) -> dict[str, Any]:
+    """Report passive levels, not proof of pin mux, I2C identity, or no contention."""
+    observations: dict[str, Any] = {}
+    for pin, role in ((19, "CH224A PD strap"), (20, "PIO I2C SCL read-only tap")):
+        levels = [(sample >> (pin - 10)) & 1 for sample in samples]
+        observations[f"GP{pin}"] = {
+            "bit": pin - 10,
+            "role": role,
+            "values_seen": sorted(set(levels)),
+            "transitions": sum(before != after for before, after in zip(levels, levels[1:])),
+            "fixed_level_validated": False,
+        }
+    scl = observations["GP20"]
+    scl["status"] = "not_verified" if scl["transitions"] else "not_exercised"
+    scl["dynamic_scl_mapping_validated"] = False
+    return {
+        **observations,
+        "read_only_no_contention_verified": False,
+        "required_checks": list(WIDE11_MAPPING_READ_ONLY_CHECKS),
+    }
+
+
 def validate_wide11_mapping_payload(
     sample_payload: bytes,
     *,
@@ -388,6 +457,11 @@ def validate_wide11_mapping_payload(
     pattern_period_samples = hold_samples * len(pattern_nibbles)
     if pattern_period_samples <= 1:
         raise ValueError("WIDE11 mapping pattern period must be at least two samples")
+    scope = {
+        "pattern_mask": WIDE11_MAPPING_PATTERN_MASK,
+        "unverified_bits": [bit for bit in range(11) if bit not in WIDE11_MAPPING_OBSERVED_BITS],
+        "read_only_taps": wide11_read_only_tap_observations(samples[:check_samples]),
+    }
 
     best: dict[str, Any] | None = None
     for phase in range(pattern_period_samples):
@@ -395,19 +469,19 @@ def validate_wide11_mapping_payload(
         mismatch_count = 0
         bit_values = {bit: set() for bit in WIDE11_MAPPING_OBSERVED_BITS}
         bit_transitions = {bit: 0 for bit in WIDE11_MAPPING_OBSERVED_BITS}
-        previous_expected = wide11_mapping_expected_sample(pattern_nibbles, hold_samples, 0, phase)
+        previous_observed = samples[0] & WIDE11_MAPPING_PATTERN_MASK
         for index in range(check_samples):
-            observed = samples[index] & MASK_WIDE11
+            observed = samples[index] & WIDE11_MAPPING_PATTERN_MASK
             expected = wide11_mapping_expected_sample(pattern_nibbles, hold_samples, index, phase)
             for bit in WIDE11_MAPPING_OBSERVED_BITS:
                 bit_values[bit].add((observed >> bit) & 1)
-                if index > 0 and ((previous_expected >> bit) & 1) != ((expected >> bit) & 1):
+                if index > 0 and ((previous_observed >> bit) & 1) != ((observed >> bit) & 1):
                     bit_transitions[bit] += 1
             if observed != expected:
                 mismatch_count += 1
                 if len(mismatches) < MAX_STREAM_DIAGNOSTIC_RECORDS:
                     mismatches.append({"sample_index": index, "expected": expected, "observed": observed, "xor": observed ^ expected})
-            previous_expected = expected
+            previous_observed = observed
         candidate = {
             "phase_samples": phase,
             "mismatch_count": mismatch_count,
@@ -420,7 +494,7 @@ def validate_wide11_mapping_payload(
         if mismatch_count == 0:
             independent_bits = all(bit_values[bit] == {0, 1} and bit_transitions[bit] > 0 for bit in WIDE11_MAPPING_OBSERVED_BITS)
             if independent_bits:
-                return {"pass": True, "reason": "ok", "checked_samples": check_samples, **candidate}
+                return {"pass": True, "reason": "ok", "checked_samples": check_samples, **scope, **candidate}
 
     assert best is not None
     inactive_bits = [
@@ -428,8 +502,8 @@ def validate_wide11_mapping_payload(
         if values != [0, 1] or int(cast(dict[str, int], best["bit_transitions"])[bit]) <= 0
     ]
     if inactive_bits:
-        return {"pass": False, "reason": "WIDE11 mapping pattern did not independently exercise every required bit", "inactive_bits": inactive_bits, "checked_samples": check_samples, **best}
-    return {"pass": False, "reason": "WIDE11 mapping payload mismatches expected pattern", "checked_samples": check_samples, **best}
+        return {"pass": False, "reason": "WIDE11 mapping pattern did not independently exercise every required bit", "inactive_bits": inactive_bits, "checked_samples": check_samples, **scope, **best}
+    return {"pass": False, "reason": "WIDE11 mapping payload mismatches expected pattern", "checked_samples": check_samples, **scope, **best}
 
 
 def validate_wide11_gp10_uart_low_others_payload(sample_payload: bytes, *, check_samples: int) -> dict[str, Any]:
@@ -443,8 +517,6 @@ def validate_wide11_gp10_uart_low_others_payload(sample_payload: bytes, *, check
     gp10_runs: list[dict[str, int]] = []
     current_value: int | None = None
     current_run_start = 0
-    zero_mask_violations: list[dict[str, int]] = []
-    zero_mask_violation_count = 0
 
     for index, sample in enumerate(samples[:check_samples]):
         observed = sample & MASK_WIDE11
@@ -459,39 +531,33 @@ def validate_wide11_gp10_uart_low_others_payload(sample_payload: bytes, *, check
             current_value = gp10
             current_run_start = index
 
-        unexpected = observed & WIDE11_MAPPING_LOW_OTHERS_ZERO_MASK
-        if unexpected != 0:
-            zero_mask_violation_count += 1
-            if len(zero_mask_violations) < MAX_STREAM_DIAGNOSTIC_RECORDS:
-                zero_mask_violations.append({"sample_index": index, "observed": observed, "unexpected_mask": unexpected})
-
     if current_value is not None and len(gp10_runs) < MAX_STREAM_DIAGNOSTIC_RECORDS:
         gp10_runs.append({"value": current_value, "start": current_run_start, "length": check_samples - current_run_start})
 
     gp10_low_high_seen = gp10_values == {0, 1}
     gp10_transition_count = sum(1 for run in gp10_runs[1:] if run["length"] > 0)
     result = {
-        "pass": gp10_low_high_seen and zero_mask_violation_count == 0,
+        "pass": gp10_low_high_seen,
         "reason": "ok",
         "checked_samples": check_samples,
         "profile": "gp10_uart_low_others",
         "gp10_bit": 0,
         "zero_mask": WIDE11_MAPPING_LOW_OTHERS_ZERO_MASK,
-        "zero_mask_bits": {f"GP{pin}": pin - 10 for pin in range(11, 21)},
+        "zero_mask_bits": {},
+        "zero_mask_validated": False,
+        "unverified_bits": list(range(1, 11)),
         "gp10_values": sorted(gp10_values),
         "gp10_low_high_seen": gp10_low_high_seen,
         "gp10_transition_count": gp10_transition_count,
         "first_gp10_runs": gp10_runs,
-        "zero_mask_violation_count": zero_mask_violation_count,
-        "first_zero_mask_violations": zero_mask_violations,
+        "read_only_taps": wide11_read_only_tap_observations(samples[:check_samples]),
         "limitations": [
             "Independent high-state mapping for GP11-GP20 is not validated by this reduced single-wire test",
-            "Selected external mapping coverage for GP11/GP18/GP20 is not exercised when only GP10 is driven",
+            "GP11-GP20 are unconnected; their levels are unverified, not expected-low zero-mask passes",
+            "GP20 SCL identity, pin mux preservation, and no contention require separate board-owned I2C evidence",
         ],
     }
-    if zero_mask_violation_count != 0:
-        result["reason"] = "WIDE11 GP10 UART low-others check saw unexpected high/crosstalk on bits1..10"
-    elif not gp10_low_high_seen:
+    if not gp10_low_high_seen:
         result["reason"] = "WIDE11 GP10 UART low-others check did not observe both low and high runs on bit0"
     return result
 
@@ -596,13 +662,47 @@ def _decode_single_bits(sample_payload: bytes, sample_count: int, channel_mask: 
     )
 
 
+def _decode_dense_bits(sample_payload: bytes, sample_count: int, channel_count: int) -> bytes:
+    bit_count = sample_count * channel_count
+    expected_len = (bit_count + 7) // 8
+    if len(sample_payload) != expected_len:
+        raise ValueError(f"DENSE_BITS payload length {len(sample_payload)} != expected {expected_len}")
+    trailing_bits = bit_count % 8
+    if trailing_bits and sample_payload[-1] & ~((1 << trailing_bits) - 1):
+        raise ValueError("DENSE_BITS payload has non-zero tail padding")
+
+    bytes_per_sample = (channel_count + 7) // 8
+    out = bytearray(sample_count * bytes_per_sample)
+    accumulator = 0
+    available_bits = 0
+    input_pos = 0
+    value_mask = (1 << channel_count) - 1
+    for sample_index in range(sample_count):
+        while available_bits < channel_count:
+            accumulator |= sample_payload[input_pos] << available_bits
+            available_bits += 8
+            input_pos += 1
+        value = accumulator & value_mask
+        accumulator >>= channel_count
+        available_bits -= channel_count
+        output_pos = sample_index * bytes_per_sample
+        out[output_pos] = value & 0xFF
+        if bytes_per_sample == 2:
+            out[output_pos + 1] = value >> 8
+    return bytes(out)
+
+
 def decode_sigrok_data_payload(meta: SigrokDataMeta, sample_payload: bytes) -> bytes:
-    if meta.sample_count <= 0:
-        raise ValueError("DATA sample_count must be non-zero")
+    if not 1 <= meta.sample_count <= 0xFFFF:
+        raise ValueError("DATA sample_count must be a non-zero uint16")
+    if meta.channel_mask <= 0 or meta.channel_mask & ~0x07FF:
+        raise ValueError("DATA channel_mask must be non-zero within 0x07ff")
+    if len(sample_payload) > SIGROK_MAX_SAMPLE_PAYLOAD_BYTES:
+        raise ValueError("DATA sample payload exceeds 4096-byte limit")
     bytes_per_sample = sigrok_bytes_per_sample(meta.channel_mask)
-    if bytes_per_sample <= 0:
-        raise ValueError("DATA channel_mask selects no channels")
     expected_len = meta.sample_count * bytes_per_sample
+    if meta.compression == COMPRESSION_DENSE_BITS:
+        return _decode_dense_bits(sample_payload, meta.sample_count, meta.channel_mask.bit_count())
     if meta.compression in (COMPRESSION_NONE, COMPRESSION_BIT_PACK):
         if len(sample_payload) != expected_len:
             raise ValueError(f"BIT_PACK payload length {len(sample_payload)} != expected {expected_len}")
@@ -904,20 +1004,248 @@ def board_health(http_base: str, timeout_s: float) -> dict[str, Any]:
         return {"ok": False, "elapsed_s": time.monotonic() - started, "error": str(exc)}
 
 
+def _is_signed_int32(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and -(1 << 31) <= value <= (1 << 31) - 1
+
+
+def _is_adc_mask(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= 0xFF
+        and (value & ~ADC_CURRENT_MASK) == 0
+    )
+
+
+def _adc_schema_result(errors: list[str], **details: Any) -> dict[str, Any]:
+    return {"valid": not errors, "errors": errors, **details}
+
+
+def _validate_adc_descriptor_identity(
+    entry: object,
+    index: int,
+    *,
+    errors: list[str],
+    unit_key: str,
+    expected_unit: str,
+    prefix: str,
+) -> Mapping[str, Any] | None:
+    descriptor = ADC_DESCRIPTORS[index]
+    if not isinstance(entry, Mapping):
+        errors.append(f"{prefix} must be an object")
+        return None
+    if entry.get("name") != descriptor.name:
+        errors.append(f"{prefix}.name must be {descriptor.name!r}")
+    if entry.get("signal") != descriptor.signal:
+        errors.append(f"{prefix}.signal must be {descriptor.signal!r}")
+    if entry.get("kind") != descriptor.kind:
+        errors.append(f"{prefix}.kind must be {descriptor.kind!r}")
+    if entry.get(unit_key) != expected_unit:
+        errors.append(f"{prefix}.{unit_key} must be {expected_unit!r}")
+    return entry
+
+
+def _validate_adc_sensor_value(value: object, prefix: str, errors: list[str]) -> None:
+    if not isinstance(value, Mapping):
+        errors.append(f"{prefix}.sensor_value must be an object")
+        return
+    val1 = value.get("val1")
+    val2 = value.get("val2")
+    if not _is_signed_int32(val1) or not _is_signed_int32(val2):
+        errors.append(f"{prefix}.sensor_value.val1/val2 must be signed 32-bit integers")
+        return
+    scalar = val1 * 1_000_000 + val2
+    if not _is_signed_int32(scalar):
+        errors.append(f"{prefix}.sensor_value must fit a signed 32-bit micro-unit scalar")
+
+
+def validate_http_adc_readings(readings: object) -> dict[str, Any]:
+    errors: list[str] = []
+    entries = readings if isinstance(readings, list) else None
+    if entries is None:
+        errors.append("readings must be a list")
+    elif len(entries) != len(ADC_DESCRIPTORS):
+        errors.append(f"readings must contain {len(ADC_DESCRIPTORS)} descriptors, got {len(entries)}")
+
+    if entries is not None:
+        for index, descriptor in enumerate(ADC_DESCRIPTORS):
+            if index >= len(entries):
+                break
+            prefix = f"readings[{index}]"
+            entry = entries[index]
+            if not isinstance(entry, Mapping):
+                errors.append(f"{prefix} must be an object")
+                continue
+            if entry.get("name") != descriptor.name:
+                errors.append(f"{prefix}.name must be {descriptor.name!r}")
+            if entry.get("signal") != descriptor.signal:
+                errors.append(f"{prefix}.signal must be {descriptor.signal!r}")
+            if entry.get("sensor_channel") != descriptor.kind:
+                errors.append(f"{prefix}.sensor_channel must be {descriptor.kind!r}")
+            if entry.get("unit") != descriptor.http_unit:
+                errors.append(f"{prefix}.unit must be {descriptor.http_unit!r}")
+            if "raw" not in entry:
+                errors.append(f"{prefix}.raw must be present")
+            elif entry.get("raw") is not None and not _is_signed_int32(entry.get("raw")):
+                errors.append(f"{prefix}.raw must be null or a signed 32-bit integer")
+            if not _is_signed_int32(entry.get("mv")):
+                errors.append(f"{prefix}.mv must be a signed 32-bit integer")
+            _validate_adc_sensor_value(entry.get("sensor_value"), prefix, errors)
+
+            if descriptor.kind == "current":
+                if not isinstance(entry.get("power_enabled"), bool):
+                    errors.append(f"{prefix}.power_enabled must be a boolean")
+                if not _is_signed_int32(entry.get("current_ua")):
+                    errors.append(f"{prefix}.current_ua must be a signed 32-bit integer")
+                voltage_valid = entry.get("voltage_valid")
+                voltage_uv = entry.get("voltage_uv")
+                if not isinstance(voltage_valid, bool):
+                    errors.append(f"{prefix}.voltage_valid must be a boolean")
+                elif voltage_valid and not _is_signed_int32(voltage_uv):
+                    errors.append(f"{prefix}.voltage_uv must be a signed 32-bit integer when voltage_valid is true")
+                elif not voltage_valid and voltage_uv is not None and not _is_signed_int32(voltage_uv):
+                    errors.append(f"{prefix}.voltage_uv must be null or a signed 32-bit integer")
+            elif descriptor.kind == "voltage":
+                for field in ("power_enabled", "current_ua", "voltage_valid", "voltage_uv"):
+                    if field in entry:
+                        errors.append(f"{prefix}.{field} is not valid for a voltage descriptor")
+            else:
+                errors.append(f"{prefix} has unsupported kind {descriptor.kind!r}")
+
+    return _adc_schema_result(errors, descriptor_count=len(ADC_DESCRIPTORS), reading_count=len(entries) if entries is not None else 0)
+
+
+def validate_ws_adc_single_readings(readings: object) -> dict[str, Any]:
+    errors: list[str] = []
+    entries = readings if isinstance(readings, list) else None
+    if entries is None:
+        errors.append("readings must be a list")
+    elif len(entries) != len(ADC_DESCRIPTORS):
+        errors.append(f"readings must contain {len(ADC_DESCRIPTORS)} descriptors, got {len(entries)}")
+
+    if entries is not None:
+        for index, descriptor in enumerate(ADC_DESCRIPTORS):
+            if index >= len(entries):
+                break
+            prefix = f"readings[{index}]"
+            entry = _validate_adc_descriptor_identity(entries[index], index, errors=errors, unit_key="unit", expected_unit=descriptor.compact_unit, prefix=prefix)
+            if entry is None:
+                continue
+            if not _is_signed_int32(entry.get("value")):
+                errors.append(f"{prefix}.value must be a signed 32-bit integer")
+            if descriptor.kind == "current":
+                if not isinstance(entry.get("power_enabled"), bool):
+                    errors.append(f"{prefix}.power_enabled must be a boolean")
+                if not _is_signed_int32(entry.get("current_ua")):
+                    errors.append(f"{prefix}.current_ua must be a signed 32-bit integer")
+                if not isinstance(entry.get("voltage_valid"), bool):
+                    errors.append(f"{prefix}.voltage_valid must be a boolean")
+                if not _is_signed_int32(entry.get("voltage_uv")):
+                    errors.append(f"{prefix}.voltage_uv must be a signed 32-bit integer")
+                if _is_signed_int32(entry.get("current_ua")) and _is_signed_int32(entry.get("value")) and entry.get("value") != entry.get("current_ua"):
+                    errors.append(f"{prefix}.value must equal current_ua")
+            elif descriptor.kind == "voltage":
+                for field in ("power_enabled", "current_ua", "voltage_valid", "voltage_uv"):
+                    if field in entry:
+                        errors.append(f"{prefix}.{field} is not valid for a voltage descriptor")
+            else:
+                errors.append(f"{prefix} has unsupported kind {descriptor.kind!r}")
+
+    return _adc_schema_result(errors, descriptor_count=len(ADC_DESCRIPTORS), reading_count=len(entries) if entries is not None else 0)
+
+
+def validate_ws_adc_batch(message: object) -> dict[str, Any]:
+    errors: list[str] = []
+    if not isinstance(message, Mapping):
+        return _adc_schema_result(["batch message must be an object"])
+
+    channels = message.get("channels")
+    samples = message.get("samples")
+    if not isinstance(channels, list):
+        errors.append("channels must be a list")
+    elif len(channels) != len(ADC_DESCRIPTORS):
+        errors.append(f"channels must contain {len(ADC_DESCRIPTORS)} descriptors, got {len(channels)}")
+
+    if isinstance(channels, list):
+        for index, descriptor in enumerate(ADC_DESCRIPTORS):
+            if index >= len(channels):
+                break
+            _validate_adc_descriptor_identity(
+                channels[index],
+                index,
+                errors=errors,
+                unit_key="unit",
+                expected_unit=descriptor.compact_unit,
+                prefix=f"channels[{index}]",
+            )
+
+    if not isinstance(samples, list):
+        errors.append("samples must be a list")
+    else:
+        if not samples:
+            errors.append("samples must not be empty")
+        if len(samples) > ADC_MAX_BATCH_SAMPLES:
+            errors.append(f"samples must contain at most {ADC_MAX_BATCH_SAMPLES} entries, got {len(samples)}")
+        for sample_index, sample in enumerate(samples):
+            prefix = f"samples[{sample_index}]"
+            if not isinstance(sample, Mapping):
+                errors.append(f"{prefix} must be an object")
+                continue
+            values = sample.get("values")
+            if not isinstance(values, list):
+                errors.append(f"{prefix}.values must be a list")
+            else:
+                if len(values) != len(ADC_DESCRIPTORS):
+                    errors.append(
+                        f"{prefix}.values must contain {len(ADC_DESCRIPTORS)} entries, got {len(values)}"
+                    )
+                for value_index, value in enumerate(values):
+                    if not _is_signed_int32(value):
+                        errors.append(f"{prefix}.values[{value_index}] must be a signed 32-bit integer")
+            voltages = sample.get("voltages_uv")
+            if not isinstance(voltages, list):
+                errors.append(f"{prefix}.voltages_uv must be a list")
+            else:
+                if len(voltages) != ADC_CURRENT_CHANNEL_COUNT:
+                    errors.append(
+                        f"{prefix}.voltages_uv must contain {ADC_CURRENT_CHANNEL_COUNT} entries, got {len(voltages)}"
+                    )
+                for voltage_index, voltage in enumerate(voltages):
+                    if not _is_signed_int32(voltage):
+                        errors.append(f"{prefix}.voltages_uv[{voltage_index}] must be a signed 32-bit integer")
+            for mask_field in ("power_enabled_mask", "voltage_valid_mask"):
+                mask = sample.get(mask_field)
+                if not _is_adc_mask(mask):
+                    errors.append(
+                        f"{prefix}.{mask_field} must be an unsigned integer within 0..255 using only bits 0..3"
+                    )
+
+    return _adc_schema_result(
+        errors,
+        descriptor_count=len(ADC_DESCRIPTORS),
+        current_count=ADC_CURRENT_CHANNEL_COUNT,
+        sample_count=len(samples) if isinstance(samples, list) else 0,
+        max_batch_samples=ADC_MAX_BATCH_SAMPLES,
+    )
+
+
 def adc_http_health(http_base: str, timeout_s: float) -> dict[str, Any]:
     started = time.monotonic()
     try:
         payload = http_json_request("GET", f"{http_base}/api/v1/adc/read", timeout_s)
         readings = payload.get("readings")
+        validation = validate_http_adc_readings(readings)
         return {
-            "ok": bool(payload.get("ok")) and isinstance(readings, list) and len(readings) > 0,
+            "ok": bool(payload.get("ok")) and validation["valid"],
             "http_status": payload.get("_http_status"),
             "elapsed_s": time.monotonic() - started,
             "reading_count": len(readings) if isinstance(readings, list) else 0,
+            "schema_valid": validation["valid"],
+            "schema_errors": validation["errors"],
             "error": payload.get("error"),
         }
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "elapsed_s": time.monotonic() - started, "error": str(exc)}
+        return {"ok": False, "elapsed_s": time.monotonic() - started, "schema_valid": False, "schema_errors": [str(exc)], "error": str(exc)}
 
 
 def sigrok_handshake(sock: socket.socket, timeout_s: float) -> dict[str, Any]:
@@ -1177,35 +1505,66 @@ def create_live_session_ws_url(http_base: str, timeout_s: float) -> str:
     return ws_url
 
 
-def telemetry_record_from_message(message: Mapping[str, Any], received_monotonic_s: float) -> dict[str, Any] | None:
+@dataclass(frozen=True, slots=True)
+class TelemetryParseResult:
+    record: dict[str, Any] | None = None
+    schema_errors: tuple[str, ...] = ()
+
+
+def telemetry_claims_adc_schema(message: Mapping[str, Any]) -> bool:
+    return (
+        message.get("type") in ("telemetry", "telemetry-batch")
+        and message.get("topic") in ("adc", "live")
+    )
+
+
+def _bounded_telemetry_schema_errors(errors: list[str]) -> tuple[str, ...]:
+    return tuple(errors[:MAX_STREAM_DIAGNOSTIC_RECORDS])
+
+
+def _telemetry_schema_error_record(message: Mapping[str, Any], errors: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        "type": message.get("type"),
+        "topic": message.get("topic"),
+        "errors": list(errors),
+    }
+
+
+def telemetry_record_from_message(message: Mapping[str, Any], received_monotonic_s: float) -> TelemetryParseResult:
     message_type = message.get("type")
-    if message_type == "telemetry" and message.get("topic") == "adc":
-        return {
+    if not telemetry_claims_adc_schema(message):
+        return TelemetryParseResult()
+    if message_type == "telemetry":
+        validation = validate_ws_adc_single_readings(message.get("readings"))
+        if not validation["valid"]:
+            return TelemetryParseResult(schema_errors=_bounded_telemetry_schema_errors(validation["errors"]))
+        return TelemetryParseResult(record={
             "sequence": message.get("sequence"),
             "sample_sequence": message.get("sample_sequence"),
             "uptime_us": message.get("uptime_us"),
             "device_t_mono_us": message.get("device_t_mono_us"),
             "received_monotonic_s": received_monotonic_s,
             "message_type": message_type,
-        }
-    if message_type == "telemetry-batch" and message.get("topic") == "adc":
-        samples = message.get("samples")
-        if not isinstance(samples, list) or not samples:
-            return None
-        last = samples[-1]
-        if not isinstance(last, Mapping):
-            return None
-        return {
-            "sequence": last.get("sequence"),
-            "sample_sequence": last.get("sample_sequence"),
-            "uptime_us": last.get("uptime_us"),
-            "device_t_mono_us": last.get("device_t_mono_us"),
-            "received_monotonic_s": received_monotonic_s,
-            "message_type": message_type,
-            "batch_sample_count": len(samples),
-            "dropped_samples": message.get("dropped_samples"),
-        }
-    return None
+        })
+    validation = validate_ws_adc_batch(message)
+    if not validation["valid"]:
+        return TelemetryParseResult(schema_errors=_bounded_telemetry_schema_errors(validation["errors"]))
+    samples = message.get("samples")
+    if not isinstance(samples, list) or not samples:
+        return TelemetryParseResult(schema_errors=("samples must not be empty",))
+    last = samples[-1]
+    if not isinstance(last, Mapping):
+        return TelemetryParseResult(schema_errors=("last sample must be an object",))
+    return TelemetryParseResult(record={
+        "sequence": last.get("sequence"),
+        "sample_sequence": last.get("sample_sequence"),
+        "uptime_us": last.get("uptime_us"),
+        "device_t_mono_us": last.get("device_t_mono_us"),
+        "received_monotonic_s": received_monotonic_s,
+        "message_type": message_type,
+        "batch_sample_count": len(samples),
+        "dropped_samples": message.get("dropped_samples"),
+    })
 
 
 def telemetry_sequence_value(record: Mapping[str, Any]) -> int | None:
@@ -1254,6 +1613,8 @@ def telemetry_read_until(
     binary_frames = 0
     other_json = 0
     recv_timeouts = 0
+    schema_errors = 0
+    schema_error_records: list[dict[str, Any]] = []
     errors: list[str] = []
     deadline = time.monotonic() + timeout_s
     try:
@@ -1283,7 +1644,15 @@ def telemetry_read_until(
             if not isinstance(parsed, Mapping):
                 other_json += 1
                 continue
-            record = telemetry_record_from_message(parsed, received)
+            parse_result = telemetry_record_from_message(parsed, received)
+            if parse_result.schema_errors:
+                schema_errors += 1
+                if len(schema_error_records) < MAX_STREAM_DIAGNOSTIC_RECORDS:
+                    schema_error_records.append(_telemetry_schema_error_record(parsed, parse_result.schema_errors))
+                if len(errors) < MAX_STREAM_DIAGNOSTIC_RECORDS:
+                    errors.append(f"schema:{parsed.get('type')}:{parse_result.schema_errors[0]}")
+                continue
+            record = parse_result.record
             if record is None:
                 other_json += 1
                 continue
@@ -1299,6 +1668,8 @@ def telemetry_read_until(
         "binary_frames": binary_frames,
         "other_json": other_json,
         "recv_timeouts": recv_timeouts,
+        "schema_errors": schema_errors,
+        "schema_error_records": schema_error_records,
         "errors": errors,
         "elapsed_s": max(0.0, timeout_s - max(0.0, deadline - time.monotonic())),
     }
@@ -1328,6 +1699,8 @@ def telemetry_read_during_overlap(
     binary_frames = 0
     other_json = 0
     recv_timeouts = 0
+    schema_errors = 0
+    schema_error_records: list[dict[str, Any]] = []
     errors: list[str] = []
     reset_observed = False
     old_epoch_last_sequence = baseline_sequence
@@ -1360,7 +1733,15 @@ def telemetry_read_during_overlap(
         if not isinstance(parsed, Mapping):
             other_json += 1
             continue
-        record = telemetry_record_from_message(parsed, received)
+        parse_result = telemetry_record_from_message(parsed, received)
+        if parse_result.schema_errors:
+            schema_errors += 1
+            if len(schema_error_records) < MAX_STREAM_DIAGNOSTIC_RECORDS:
+                schema_error_records.append(_telemetry_schema_error_record(parsed, parse_result.schema_errors))
+            if len(errors) < MAX_STREAM_DIAGNOSTIC_RECORDS:
+                errors.append(f"schema:{parsed.get('type')}:{parse_result.schema_errors[0]}")
+            continue
+        record = parse_result.record
         if record is None:
             other_json += 1
             continue
@@ -1401,11 +1782,19 @@ def telemetry_read_during_overlap(
         "reset_epoch_record_count": len(reset_epoch_records),
         "sequence_reset_observed": reset_observed,
         "inferred_release_monotonic_s": inferred_release_monotonic_s,
-        "expected_pause_observed": len(old_epoch_pause_records) == 0,
+        "expected_pause_observed": (
+            len(old_epoch_pause_records) == 0
+            and schema_errors == 0
+            and malformed_json == 0
+            and binary_frames == 0
+            and not errors
+        ),
         "malformed_json": malformed_json,
         "binary_frames": binary_frames,
         "other_json": other_json,
         "recv_timeouts": recv_timeouts,
+        "schema_errors": schema_errors,
+        "schema_error_records": schema_error_records,
         "errors": errors,
         "elapsed_s": max(0.0, time.monotonic() - start_monotonic_s),
     }
@@ -1503,6 +1892,8 @@ def sigrok_tcp_wide11_telemetry_isolation_case(args: argparse.Namespace) -> dict
             "binary_frames": post_release_after_helper.get("binary_frames", 0),
             "other_json": post_release_after_helper.get("other_json", 0),
             "recv_timeouts": post_release_after_helper.get("recv_timeouts", 0),
+            "schema_errors": post_release_after_helper.get("schema_errors", 0),
+            "schema_error_records": post_release_after_helper.get("schema_error_records", []),
             "errors": post_release_after_helper.get("errors", []),
         }
         post_last_sequence = telemetry_sequence_value(post_records[-1]) if post_records else None
@@ -1525,13 +1916,19 @@ def sigrok_tcp_wide11_telemetry_isolation_case(args: argparse.Namespace) -> dict
                 pass
 
     baseline_result = cast(Mapping[str, Any], result.get("baseline", {}))
+    subscribe_result = cast(Mapping[str, Any], result.get("subscribe", {}))
     overlap_result = cast(Mapping[str, Any], result.get("overlap", {}))
     post_release_result = cast(Mapping[str, Any], result.get("post_release", {}))
     raw_result = cast(Mapping[str, Any], result.get("raw_tcp_wide11_burst", {}))
     adc_after = cast(Mapping[str, Any], result.get("adc_http_health_after", {}))
     checks = [
+        (bool(subscribe_result.get("connected", True)), "telemetry WS disconnected or errored during subscribe"),
+        (int(subscribe_result.get("schema_errors", 0) or 0) == 0, "invalid ADC schema in telemetry subscribe"),
+        (bool(baseline_result.get("connected", False)), "baseline telemetry WS disconnected or errored"),
+        (int(baseline_result.get("schema_errors", 0) or 0) == 0, "invalid ADC schema in baseline telemetry"),
         (int(baseline_result.get("record_count", 0) or 0) >= args.telemetry_isolation_baseline_samples, "baseline telemetry not established"),
         (bool(overlap_result.get("connected", False)), "telemetry WS disconnected or errored during overlap"),
+        (int(overlap_result.get("schema_errors", 0) or 0) == 0, "invalid ADC schema received on telemetry WS during overlap"),
         (int(overlap_result.get("malformed_json", 0) or 0) == 0, "malformed JSON received on telemetry WS"),
         (int(overlap_result.get("binary_frames", 0) or 0) == 0, "binary contamination received on telemetry WS"),
         (bool(overlap_result.get("expected_pause_observed", False)), "telemetry was emitted during arena pause/lease interval"),
@@ -1539,6 +1936,7 @@ def sigrok_tcp_wide11_telemetry_isolation_case(args: argparse.Namespace) -> dict
         (int(cast(Mapping[str, Any], raw_result.get("stats", {})).get("received_sample_count", 0) or 0) >= WIDE11_MAPPING_POST_SAMPLES, "raw TCP WIDE11 did not receive 100000 samples"),
         (int(cast(Mapping[str, Any], raw_result.get("stats", {})).get("data_frames", 0) or 0) == WIDE11_BURST_EXPECTED_DATA_FRAMES, "raw TCP WIDE11 did not receive 98 DATA frames"),
         (bool(post_release_result.get("connected", False)), "telemetry WS disconnected or errored during post-release collection"),
+        (int(post_release_result.get("schema_errors", 0) or 0) == 0, "invalid ADC schema received on telemetry WS after release"),
         (int(post_release_result.get("malformed_json", 0) or 0) == 0, "malformed JSON received on telemetry WS after release"),
         (int(post_release_result.get("binary_frames", 0) or 0) == 0, "binary contamination received on telemetry WS after release"),
         (int(post_release_result.get("record_count", 0) or 0) >= args.telemetry_isolation_post_release_samples, "fresh telemetry did not resume after release"),
@@ -1986,7 +2384,7 @@ def sigrok_tcp_wide11_mapping_case(args: argparse.Namespace) -> dict[str, Any]:
     mode = MODE_CASES["WIDE11"]
     stats = StreamStats()
     decoded_payload = bytearray()
-    stimulus_profile = "gp10_uart_low_others" if args.wide11_map_gp10_uart_low_others else "external_4bit"
+    stimulus_profile = "gp10_uart_low_others" if args.wide11_map_gp10_uart_low_others else "external_3bit"
     result: dict[str, Any] = {
         "case": "sigrok_tcp_wide11_gp10_uart_low_others" if stimulus_profile == "gp10_uart_low_others" else "sigrok_tcp_wide11_deep_burst_mapping",
         "transport": "tcp",
@@ -2001,25 +2399,32 @@ def sigrok_tcp_wide11_mapping_case(args: argparse.Namespace) -> dict[str, Any]:
         "trigger_name": TRIGGER_NAMES[WIDE11_MAPPING_TRIGGER_TYPE],
         "trigger_channel": WIDE11_MAPPING_TRIGGER_CHANNEL,
         "config_must_be_v2": True,
-        "observed_mapping": {"GP10": 0, "GP11": 1, "GP18": 8, "GP20": 10},
+        "observed_mapping": {"GP10": 0, "GP11": 1, "GP18": 8},
+        "read_only_mapping": {"GP19": 9, "GP20": 10},
+        "read_only_checks_required": list(WIDE11_MAPPING_READ_ONLY_CHECKS),
+        "read_only_no_contention_verified": False,
+        "dynamic_scl_mapping_validated": False,
         "stimulus_profile": stimulus_profile,
         "mapping_profile": stimulus_profile,
-        "validation_scope": "single_channel_reduced" if stimulus_profile == "gp10_uart_low_others" else "multi_channel_external_4bit",
-        "selected_external_4bit_mapping_validated": False,
+        "validation_scope": "single_channel_reduced" if stimulus_profile == "gp10_uart_low_others" else "multi_channel_external_3bit",
+        "selected_external_3bit_mapping_validated": False,
         "stimulus_method": "uart_tx_to_gp10" if stimulus_profile == "gp10_uart_low_others" else "external_pattern_generator",
         "physical_prerequisite": WIDE11_MAPPING_GP10_UART_PREREQUISITE if stimulus_profile == "gp10_uart_low_others" else WIDE11_MAPPING_PHYSICAL_PREREQUISITE,
         "external_generator_acknowledged": bool(args.wide11_map_external_generator),
         "gp10_uart_low_others_acknowledged": bool(args.wide11_map_gp10_uart_low_others),
         "expected_pattern_nibbles": args.wide11_map_pattern,
+        "pattern_mask": WIDE11_MAPPING_PATTERN_MASK if stimulus_profile == "external_3bit" else None,
         "expected_hold_samples": args.wide11_map_hold_samples,
         "check_samples": args.wide11_map_check_samples,
         "zero_mask": WIDE11_MAPPING_LOW_OTHERS_ZERO_MASK if stimulus_profile == "gp10_uart_low_others" else None,
-        "validation_limitations": [] if stimulus_profile == "external_4bit" else [
+        "validation_limitations": [
+            "GP19/GP20 are read-only; passive levels cannot verify pin mux preservation, dynamic SCL identity, or no contention",
+        ] + ([] if stimulus_profile == "external_3bit" else [
             "Independent high-state mapping for GP11-GP20 is not validated by this reduced single-wire test",
-            "Selected external mapping coverage for GP11/GP18/GP20 is not exercised when only GP10 is driven",
-        ],
+            "GP11-GP20 are unconnected; no fixed-low zero-mask pass is claimed",
+        ]),
     }
-    if stimulus_profile == "external_4bit" and not args.wide11_map_external_generator:
+    if stimulus_profile == "external_3bit" and not args.wide11_map_external_generator:
         result.update({"pass": False, "blocked": True, "reason": "WIDE11 mapping HIL requires --wide11-map-external-generator and the documented physical wiring"})
         return result
 
@@ -2142,14 +2547,15 @@ def sigrok_tcp_wide11_mapping_case(args: argparse.Namespace) -> dict[str, Any]:
         "stats": asdict(stats),
         "decoded_payload_bytes": len(decoded_payload),
         "mapping_validation": mapping_validation,
-        "selected_external_4bit_mapping_validated": stimulus_profile == "external_4bit" and bool(mapping_validation.get("pass")),
+        "selected_external_3bit_mapping_validated": stimulus_profile == "external_3bit" and bool(mapping_validation.get("pass")),
         "gp10_bit0_activity_validated": bool(mapping_validation.get("pass")) if stimulus_profile == "gp10_uart_low_others" else None,
-        "low_others_zero_mask_validated": bool(mapping_validation.get("pass")) if stimulus_profile == "gp10_uart_low_others" else None,
-        "selected_gp11_gp18_gp20_high_mapping_validated": stimulus_profile == "external_4bit" and bool(mapping_validation.get("pass")),
+        "low_others_zero_mask_validated": False,
+        "selected_gp11_gp18_high_mapping_validated": stimulus_profile == "external_3bit" and bool(mapping_validation.get("pass")),
+        "read_only_taps": mapping_validation.get("read_only_taps"),
         "trigger_event_received": stats.triggered_events > 0,
         "stop_response": stop_response,
         "board_http_health_after": board_health_after,
-        "pin_state_restore": "STOP_REQ sent and STOP_RESP required; firmware cleanup restores GP10-GP20 to SIO GPIO_INPUT",
+        "pin_state_restore": "STOP_REQ sent and STOP_RESP required; firmware restores GP10/GP11 UART and captured safe GPIO inputs, leaves GP19 high-impedance, and preserves GP20/GP21 PIO0 I2C ownership; independently verify no contention",
     })
     return result
 
@@ -2904,7 +3310,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             "name": "sigrok_high_rate_packed_burst",
             "cases": list(iter_high_rate_packed_burst_cases(args)),
             "timeout_policy": f"per-operation timeout is bounded by --timeout (default {args.timeout:g}s); health recovery probes cap at {HIGH_RATE_PACKED_BURST_HEALTH_RECOVERY_TIMEOUT_S:g}s",
-            "wiring_scope": "Available HIL wiring is /dev/ttyACM1 TX -> GP10. Unconnected selected pins are expected-low only; this matrix does not invent high-state evidence for those pins.",
+            "wiring_scope": "Available HIL wiring is /dev/ttyACM1 TX -> GP10. Leave other selected pins unconnected, never drive GP19/GP20, and do not infer fixed-low or independent high-state evidence for them.",
         })
     if "wide11-telemetry-isolation" in args.matrix:
         matrices.append({
@@ -2918,7 +3324,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             }],
         })
     if "wide11-mapping" in args.matrix:
-        stimulus_profile = "gp10_uart_low_others" if args.wide11_map_gp10_uart_low_others else "external_4bit"
+        stimulus_profile = "gp10_uart_low_others" if args.wide11_map_gp10_uart_low_others else "external_3bit"
         matrices.append({
             "name": "sigrok_tcp_wide11_gp10_uart_low_others" if stimulus_profile == "gp10_uart_low_others" else "sigrok_tcp_wide11_deep_burst_mapping",
             "cases": [{
@@ -2929,13 +3335,19 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "trigger": {"type": WIDE11_MAPPING_TRIGGER_TYPE, "name": TRIGGER_NAMES[WIDE11_MAPPING_TRIGGER_TYPE], "channel": WIDE11_MAPPING_TRIGGER_CHANNEL},
                 "stimulus_profile": stimulus_profile,
                 "mapping_profile": stimulus_profile,
-                "validation_scope": "single_channel_reduced" if stimulus_profile == "gp10_uart_low_others" else "multi_channel_external_4bit",
-                "selected_external_4bit_mapping_validated": False,
-                "requires_external_generator": stimulus_profile == "external_4bit",
+                "validation_scope": "single_channel_reduced" if stimulus_profile == "gp10_uart_low_others" else "multi_channel_external_3bit",
+                "selected_external_3bit_mapping_validated": False,
+                "requires_external_generator": stimulus_profile == "external_3bit",
+                "fixture_driven_mapping": {"GP10": 0} if stimulus_profile == "gp10_uart_low_others" else {"GP10": 0, "GP11": 1, "GP18": 8},
+                "read_only_mapping": {"GP19": 9, "GP20": 10},
+                "read_only_checks_required": list(WIDE11_MAPPING_READ_ONLY_CHECKS),
+                "read_only_no_contention_verified": False,
+                "dynamic_scl_mapping_validated": False,
                 "external_generator_acknowledged": bool(args.wide11_map_external_generator),
                 "gp10_uart_low_others_acknowledged": bool(args.wide11_map_gp10_uart_low_others),
                 "physical_prerequisite": WIDE11_MAPPING_GP10_UART_PREREQUISITE if stimulus_profile == "gp10_uart_low_others" else WIDE11_MAPPING_PHYSICAL_PREREQUISITE,
                 "pattern_nibbles": args.wide11_map_pattern,
+                "pattern_mask": WIDE11_MAPPING_PATTERN_MASK if stimulus_profile == "external_3bit" else None,
                 "hold_samples": args.wide11_map_hold_samples,
                 "check_samples": args.wide11_map_check_samples,
                 "zero_mask": WIDE11_MAPPING_LOW_OTHERS_ZERO_MASK if stimulus_profile == "gp10_uart_low_others" else None,
@@ -2974,8 +3386,8 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run logic-analyzer HIL performance matrices")
     parser.add_argument("--dry-run", action="store_true", help="print machine-readable plan without board actions")
-    parser.add_argument("--http-base", default="http://172.29.203.1")
-    parser.add_argument("--tcp-host", default="172.29.203.1")
+    parser.add_argument("--http-base", default=os.environ.get("LINKR_BOARD_URL", "http://172.29.203.1"))
+    parser.add_argument("--tcp-host", default=os.environ.get("LINKR_BOARD_HOST", "172.29.203.1"))
     parser.add_argument("--tcp-port", type=int, default=5556)
     parser.add_argument("--timeout", type=float, default=5.0, help="bounded per-operation timeout in seconds")
     parser.add_argument("--matrix", action="append", choices=["tcp-bounded", "tcp-continuous", "ws-bounded", "ws-continuous", "wide11-mapping", "wide11-telemetry-isolation", "high-rate-packed-burst", "all"])
@@ -2990,10 +3402,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--uart-stimulus", help="optional text stimulus written through pyserial")
     parser.add_argument("--uart-device", help="must be explicitly /dev/ttyACM1 when UART stimulus is used")
     parser.add_argument("--uart-baud", type=int, help="explicit UART baud for 8N1 pyserial stimulus")
-    parser.add_argument("--wide11-map-external-generator", action="store_true", help="acknowledge the documented external GP10/GP11/GP18/GP20 pattern-generator wiring and enable the WIDE11 mapping HIL")
-    parser.add_argument("--wide11-map-gp10-uart-low-others", action="store_true", help="run the reduced single-wire WIDE11 mapping HIL: /dev/ttyACM1 TX drives GP10 while GP11-GP20 remain externally low")
-    parser.add_argument("--wide11-map-pattern", default=",".join(f"0x{value:x}" for value in WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES), help="comma-separated 4-bit external-generator pattern nibbles; nibble bit0->GP10, bit1->GP11, bit2->GP18, bit3->GP20")
-    parser.add_argument("--wide11-map-hold-samples", type=int, default=WIDE11_MAPPING_DEFAULT_HOLD_SAMPLES, help="number of 100MHz sample ticks each WIDE11 mapping pattern nibble is held")
+    parser.add_argument("--wide11-map-external-generator", action="store_true", help="acknowledge external wiring to GP10/GP11/GP18 only; never drive GP19 (PD strap) or GP20 (read-only SCL tap); separate read-only/no-contention verification is required")
+    parser.add_argument("--wide11-map-gp10-uart-low-others", action="store_true", help="reduced single-wire HIL: /dev/ttyACM1 TX drives GP10; leave GP11-GP20 unconnected, not held low (zero_mask=0)")
+    parser.add_argument("--wide11-map-pattern", default=",".join(f"0x{value:x}" for value in WIDE11_MAPPING_DEFAULT_PATTERN_NIBBLES), help="comma-separated 3-bit pattern values 0..0x7; bit0->GP10, bit1->GP11, bit2->GP18; no GP20 stimulus")
+    parser.add_argument("--wide11-map-hold-samples", type=int, default=WIDE11_MAPPING_DEFAULT_HOLD_SAMPLES, help="number of 100MHz sample ticks each WIDE11 mapping pattern value is held")
     parser.add_argument("--wide11-map-check-samples", type=int, default=WIDE11_MAPPING_DEFAULT_CHECK_SAMPLES, help="decoded samples checked against the WIDE11 mapping pattern")
     parser.add_argument("--telemetry-isolation-rate-hz", type=int, default=TELEMETRY_ISOLATION_DEFAULT_RATE_HZ, help="JSON WS ADC telemetry subscription rate for wide11-telemetry-isolation")
     parser.add_argument("--telemetry-isolation-baseline-samples", type=int, default=TELEMETRY_ISOLATION_DEFAULT_BASELINE_SAMPLES, help="baseline ADC telemetry records required before raw TCP deep burst")

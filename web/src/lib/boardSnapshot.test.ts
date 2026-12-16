@@ -5,14 +5,26 @@ import {
   mapBoardStatus,
   mergeBoardWsSnapshot,
 } from "./boardSnapshot.ts";
+import { x12ControlStatusFixture } from "./switches.testFixtures.ts";
 
-test("EMPTY_BOARD_SNAPSHOT carries the documented boot-time defaults", () => {
+test("x1.2 HTTP/WS snapshots expose only sd/tf_wp and eleven safe GPIOs", () => {
+  const source = x12ControlStatusFixture();
+  for (const snapshot of [mapBoardStatus(source, []), mergeBoardWsSnapshot(EMPTY_BOARD_SNAPSHOT, source)]) {
+    assert.deepEqual(Object.keys(snapshot.switches), ["sd", "tf_wp"]);
+    assert.equal(snapshot.gpios.length, 11);
+    assert.equal(snapshot.switches.usb, undefined);
+    assert.equal(snapshot.gpios.some((gpio) => gpio.name === "GP17" || gpio.name === "GP18"), false);
+  }
+});
+
+test("EMPTY_BOARD_SNAPSHOT starts unavailable/unknown rather than inventing hardware state", () => {
   // Given the empty snapshot constant
   // When its fields are inspected
   // Then every section defaults to unavailable/empty
   assert.deepEqual(EMPTY_BOARD_SNAPSHOT.powerOutputs, []);
   assert.deepEqual(EMPTY_BOARD_SNAPSHOT.switches, {});
   assert.deepEqual(EMPTY_BOARD_SNAPSHOT.gpios, []);
+  assert.deepEqual(EMPTY_BOARD_SNAPSHOT.gpioLayoutGroups, []);
   assert.deepEqual(EMPTY_BOARD_SNAPSHOT.adc, []);
   assert.deepEqual(EMPTY_BOARD_SNAPSHOT.watchdog, {
     supported: false,
@@ -30,6 +42,18 @@ test("EMPTY_BOARD_SNAPSHOT carries the documented boot-time defaults", () => {
     cpu: { available: false },
   });
   assert.equal(EMPTY_BOARD_SNAPSHOT.config, undefined);
+  assert.equal(EMPTY_BOARD_SNAPSHOT.pd?.voltage_mv, 0);
+});
+
+test("HTTP/WS snapshots keep PD unknown until firmware reports 20 V directly", () => {
+  const initial = mapBoardStatus({}, []);
+  assert.equal(initial.pd?.voltage_mv, 0);
+  const pending = mapBoardStatus({ pd: { available: true, pd: true } }, [], initial.pd);
+  assert.equal(pending.pd?.voltage_mv, 0);
+  const reported = mapBoardStatus({ pd: { available: true, pd: true, voltage_mv: 20000 } }, [], pending.pd);
+  assert.equal(reported.pd?.voltage_mv, 20000);
+  assert.equal(mergeBoardWsSnapshot(pending, { pd: { voltage_mv: 20000 } }).pd?.voltage_mv, 20000);
+  assert.equal(mergeBoardWsSnapshot(reported, {}).pd?.voltage_mv, 20000);
 });
 
 test("mapBoardStatus treats a non-record status as an empty payload", () => {
@@ -40,11 +64,53 @@ test("mapBoardStatus treats a non-record status as an empty payload", () => {
     const snapshot = mapBoardStatus(status, []);
     assert.deepEqual(snapshot.powerOutputs, []);
     assert.deepEqual(snapshot.gpios, []);
+    assert.deepEqual(snapshot.gpioLayoutGroups, []);
     assert.deepEqual(snapshot.switches, {});
     assert.deepEqual(snapshot.watchdog, EMPTY_BOARD_SNAPSHOT.watchdog);
     assert.deepEqual(snapshot.monitoring, EMPTY_BOARD_SNAPSHOT.monitoring);
     assert.equal(snapshot.config, undefined);
     assert.equal(snapshot.powerCaptureProtocol, undefined);
+  }
+});
+
+test("HTTP and WS parse connector metadata without deriving edges from names", () => {
+  const gpio_layout_groups = [
+    { name: "J13", edge: "right", order: 1 },
+    { name: "J8", edge: "right", order: 0 },
+    { name: " x1 ", edge: "future-edge", order: 2 },
+    { name: "HDR", order: 3 },
+    { name: "j8", edge: "left", order: 9 },
+    { name: "", edge: "right", order: 4 },
+    { name: "BAD", edge: "right", order: -1 },
+    { name: "BAD2", edge: "right", order: 0.5 },
+    { name: "BAD3", edge: "right", order: "0" },
+    { name: "BAD4", edge: "right", order: Infinity },
+    null,
+  ];
+  const expected = [
+    { name: "J13", edge: "right", order: 1 },
+    { name: "J8", edge: "right", order: 0 },
+    { name: "X1", edge: "future-edge", order: 2 },
+    { name: "HDR", edge: "", order: 3 },
+  ];
+  const gpios = [{ name: "GP8", pin: 8, layoutGroup: "J13", layoutRow: 0, layoutColumn: 1 }];
+  const http = mapBoardStatus({ gpio_layout_groups, gpios }, []);
+  const ws = mergeBoardWsSnapshot(EMPTY_BOARD_SNAPSHOT, { gpio_layout_groups, gpios });
+  assert.deepEqual(http.gpioLayoutGroups, expected);
+  assert.deepEqual(ws.gpioLayoutGroups, expected);
+  assert.deepEqual(ws.gpios, http.gpios);
+  assert.equal(http.gpios[0]?.layoutColumn, 1, "coordinates are never mirrored");
+});
+
+test("WS retains omitted connector metadata and replaces or clears explicit metadata", () => {
+  const seeded = mapBoardStatus({ gpio_layout_groups: [{ name: "X", edge: "right", order: 0 }] }, []);
+  assert.equal(mergeBoardWsSnapshot(seeded, {}).gpioLayoutGroups, seeded.gpioLayoutGroups);
+  assert.deepEqual(mergeBoardWsSnapshot(seeded, {
+    gpio_layout_groups: [{ name: "Y", edge: "unknown", order: 1 }],
+  }).gpioLayoutGroups, [{ name: "Y", edge: "unknown", order: 1 }]);
+  for (const raw of [[], null, "invalid"]) {
+    assert.deepEqual(mergeBoardWsSnapshot(seeded, { gpio_layout_groups: raw }).gpioLayoutGroups, []);
+    assert.deepEqual(mapBoardStatus({ gpio_layout_groups: raw }, []).gpioLayoutGroups, []);
   }
 });
 

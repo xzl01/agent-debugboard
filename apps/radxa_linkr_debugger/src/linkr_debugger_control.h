@@ -11,6 +11,8 @@
 #include "linkr_debugger_config_codec.h"
 #include "linkr_debugger_model.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -22,19 +24,65 @@ enum linkr_debugger_sd_route {
 	LINKR_DEBUGGER_SD_ROUTE_USB_READER = 1,
 };
 
-enum linkr_debugger_usb_route {
-	LINKR_DEBUGGER_USB_ROUTE_PC = 0,
-	LINKR_DEBUGGER_USB_ROUTE_TARGET = 1,
-};
-
 struct linkr_debugger_current_sample {
 	bool rail_enabled;
 	bool raw_available;
+	bool voltage_valid;
 	int32_t raw;
 	int32_t mv;
+	int32_t voltage_uv;
 	int32_t current_ua;
 	struct sensor_value value;
 };
+
+static inline int linkr_debugger_adc_resolve_microvolts(int conversion_result,
+							 int32_t raw,
+							 uint8_t resolution,
+							 int32_t *microvolts)
+{
+	int64_t full_scale;
+	int64_t scaled;
+
+	if (microvolts == NULL) {
+		return -EINVAL;
+	}
+	if (conversion_result >= 0) {
+		return 0;
+	}
+	if (resolution == 0U || resolution > 32U) {
+		return -ERANGE;
+	}
+
+	full_scale = (int64_t)((UINT64_C(1) << resolution) - 1U);
+	scaled = ((int64_t)raw * INT64_C(3300000)) / full_scale;
+	if (scaled > INT32_MAX) {
+		*microvolts = INT32_MAX;
+	} else if (scaled < INT32_MIN) {
+		*microvolts = INT32_MIN;
+	} else {
+		*microvolts = (int32_t)scaled;
+	}
+
+	return 0;
+}
+
+static inline int linkr_debugger_adc_scale64_validate(int64_t input,
+						       uint32_t full_ohms,
+						       uint32_t output_ohms)
+{
+	if (full_ohms == 0U) {
+		return -ENOTSUP;
+	}
+	if (output_ohms == 0U) {
+		return -EINVAL;
+	}
+	if (input > INT64_MAX / (int64_t)full_ohms ||
+	    input < INT64_MIN / (int64_t)full_ohms) {
+		return -ERANGE;
+	}
+
+	return 0;
+}
 
 struct linkr_debugger_control_item_state {
 	uint8_t domain;
@@ -65,6 +113,7 @@ struct linkr_debugger_watchdog_status {
 void linkr_debugger_watchdog_boot_check(void);
 int linkr_debugger_control_init(void);
 int linkr_debugger_control_snapshot_get(struct linkr_debugger_control_snapshot *snapshot);
+int linkr_debugger_watchdog_early_arm(void);
 int linkr_debugger_watchdog_supervisor_start(void);
 
 const char *linkr_debugger_json_schema(void);
@@ -75,23 +124,16 @@ const char *linkr_debugger_usb_mode(void);
 
 bool linkr_debugger_power_output_enabled(const struct linkr_debugger_rail_desc *rail);
 int linkr_debugger_power_output_set(const struct linkr_debugger_rail_desc *rail, bool enabled);
+int linkr_debugger_power_port_state_get(const struct linkr_debugger_rail_desc *rail,
+					struct linkr_debugger_port_state *state);
 
 enum linkr_debugger_sd_route linkr_debugger_sd_route_get(void);
 const char *linkr_debugger_sd_route_name(void);
 int linkr_debugger_sd_route_set(enum linkr_debugger_sd_route route);
 
-enum linkr_debugger_usb_route linkr_debugger_usb_route_get(void);
-const char *linkr_debugger_usb_route_name(void);
-int linkr_debugger_usb_route_set(enum linkr_debugger_usb_route route);
-
 enum linkr_debugger_tf_wp_route linkr_debugger_tf_wp_route_get(void);
 const char *linkr_debugger_tf_wp_route_name(void);
 int linkr_debugger_tf_wp_route_set(enum linkr_debugger_tf_wp_route route);
-
-bool linkr_debugger_vin_switch_available(void);
-enum linkr_debugger_vin_route linkr_debugger_vin_route_get(void);
-const char *linkr_debugger_vin_route_name(void);
-int linkr_debugger_vin_route_set(enum linkr_debugger_vin_route route);
 
 int linkr_debugger_current_read(const struct linkr_debugger_current_desc *current,
 				   struct linkr_debugger_current_sample *sample);

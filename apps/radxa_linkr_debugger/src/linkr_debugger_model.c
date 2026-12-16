@@ -15,7 +15,7 @@
 #include <string.h>
 
 #define ARRAY_SIZE_LOCAL(array) (sizeof(array) / sizeof((array)[0]))
-#define INA139_SENSOR "INA139"
+#define INA226_SENSOR "INA226"
 #define ADC_SENSOR "ADC"
 #define CURRENT_UNIT "uA"
 #define VOLTAGE_UNIT "uV"
@@ -29,21 +29,37 @@ const struct linkr_debugger_rail_desc linkr_debugger_rails[] = {
 	},
 	{
 		.name = "5v_out",
-		.signal = "GP05_5V_EN",
+		.signal = "GP0_5V_EN",
 		.pin = 0,
 		.controllable = true,
 	},
 	{
 		.name = "vdd_5v",
-		.signal = "GP09_5V_WS_EN",
+		.signal = "GP01_5V_WS_EN",
 		.pin = 1,
 		.controllable = true,
 	},
 	{
 		.name = "20v_out",
-		.signal = "GP10_20V_EN",
+		.signal = "GP03_20V_EN",
 		.pin = 3,
 		.controllable = true,
+	},
+	{
+		.name = "5v_usb_hub",
+		.signal = "GPIO24_USB_CRL",
+		.parent = "vdd_5v",
+		.pin = 24,
+		.controllable = true,
+	},
+	{
+		.name = "5v_otg",
+		.signal = "OTG_USB_EN",
+		.parent = "vdd_5v",
+		.pin = 23,
+		.controllable = true,
+		.role = LINKR_DEBUGGER_RAIL_ROLE_PORT_VBUS,
+		.backfeed_capable = true,
 	},
 };
 
@@ -52,26 +68,66 @@ const size_t linkr_debugger_rail_count = ARRAY_SIZE_LOCAL(linkr_debugger_rails);
 const struct linkr_debugger_current_desc linkr_debugger_currents[] = {
 	{
 		.name = "5v_out",
-		.signal = "S_C_5V",
-		.sensor = INA139_SENSOR,
+		.signal = "INA226_5V",
+		.sensor = INA226_SENSOR,
 		.kind = LINKR_DEBUGGER_ADC_KIND_CURRENT,
+		.role = LINKR_DEBUGGER_ADC_ROLE_NATIVE,
 		.unit = CURRENT_UNIT,
-		.adc_index = 0,
+		.sensor_index = 0,
 	},
 	{
 		.name = "12v_out",
-		.signal = "S_C_12V",
-		.sensor = INA139_SENSOR,
+		.signal = "INA226_12V",
+		.sensor = INA226_SENSOR,
 		.kind = LINKR_DEBUGGER_ADC_KIND_CURRENT,
+		.role = LINKR_DEBUGGER_ADC_ROLE_NATIVE,
 		.unit = CURRENT_UNIT,
-		.adc_index = 1,
+		.sensor_index = 1,
 	},
 	{
 		.name = "20v_out",
-		.signal = "S_C_20V",
-		.sensor = INA139_SENSOR,
+		.signal = "INA226_20V",
+		.sensor = INA226_SENSOR,
 		.kind = LINKR_DEBUGGER_ADC_KIND_CURRENT,
+		.role = LINKR_DEBUGGER_ADC_ROLE_NATIVE,
 		.unit = CURRENT_UNIT,
+		.sensor_index = 2,
+	},
+	{
+		.name = "vdd_5v",
+		.signal = "INA226_VDD_5V",
+		.sensor = INA226_SENSOR,
+		.kind = LINKR_DEBUGGER_ADC_KIND_CURRENT,
+		.role = LINKR_DEBUGGER_ADC_ROLE_NATIVE,
+		.unit = CURRENT_UNIT,
+		.sensor_index = 3,
+	},
+	{
+		.name = "adc0",
+		.signal = "GPIO26_ADC0",
+		.sensor = ADC_SENSOR,
+		.note = "PD input divider; ADC pad voltage",
+		.kind = LINKR_DEBUGGER_ADC_KIND_VOLTAGE,
+		.role = LINKR_DEBUGGER_ADC_ROLE_PD_INPUT,
+		.unit = VOLTAGE_UNIT,
+		.adc_index = 0,
+	},
+	{
+		.name = "adc1",
+		.signal = "GPIO27_ADC1",
+		.sensor = ADC_SENSOR,
+		.kind = LINKR_DEBUGGER_ADC_KIND_VOLTAGE,
+		.role = LINKR_DEBUGGER_ADC_ROLE_NATIVE,
+		.unit = VOLTAGE_UNIT,
+		.adc_index = 1,
+	},
+	{
+		.name = "adc2",
+		.signal = "GPIO28_ADC2",
+		.sensor = ADC_SENSOR,
+		.kind = LINKR_DEBUGGER_ADC_KIND_VOLTAGE,
+		.role = LINKR_DEBUGGER_ADC_ROLE_NATIVE,
+		.unit = VOLTAGE_UNIT,
 		.adc_index = 2,
 	},
 	{
@@ -79,6 +135,7 @@ const struct linkr_debugger_current_desc linkr_debugger_currents[] = {
 		.signal = "GPIO29_ADC3",
 		.sensor = ADC_SENSOR,
 		.kind = LINKR_DEBUGGER_ADC_KIND_VOLTAGE,
+		.role = LINKR_DEBUGGER_ADC_ROLE_NATIVE,
 		.unit = VOLTAGE_UNIT,
 		.adc_index = 3,
 	},
@@ -91,28 +148,8 @@ _Static_assert(ARRAY_SIZE_LOCAL(linkr_debugger_currents) ==
 	       LINKR_DEBUGGER_ADC_TELEMETRY_CHANNEL_COUNT,
 	       "ADC telemetry descriptor count changed");
 _Static_assert(ARRAY_SIZE_LOCAL(linkr_debugger_currents) ==
-	       LINKR_DEBUGGER_CURRENT_SENSOR_COUNT + 1U,
+	       LINKR_DEBUGGER_CURRENT_SENSOR_COUNT + 4U,
 	       "current sensor descriptor count changed");
-
-const struct linkr_debugger_safe_gpio_desc linkr_debugger_safe_gpios[] = {
-	{ .pin = 8,  .output_capable = true, .note = "CON_REST", .layout_group = "J13", .layout_label = "RSET",    .layout_row = 0, .layout_column = 0 },
-	{ .pin = 9,  .output_capable = true, .note = "CON_USER", .layout_group = "J13", .layout_label = "USER",    .layout_row = 0, .layout_column = 1 },
-	{ .pin = 7,  .output_capable = true, .note = "CON_MAS",  .layout_group = "J13", .layout_label = "MASKROM", .layout_row = 1, .layout_column = 1 },
-	{ .pin = 15, .output_capable = true, .note = "J16_PIN11", .layout_group = "J16", .layout_label = "GP15", .layout_row = 0, .layout_column = 0 },
-	{ .pin = 29, .output_capable = false, .note = "J16_PIN12", .layout_group = "J16", .layout_label = "ADC3", .layout_row = 0, .layout_column = 1 },
-	{ .pin = 14, .output_capable = true, .note = "J16_PIN9",  .layout_group = "J16", .layout_label = "GP14", .layout_row = 1, .layout_column = 0 },
-	{ .pin = 20, .output_capable = true, .note = "J16_PIN10", .layout_group = "J16", .layout_label = "GP20", .layout_row = 1, .layout_column = 1 },
-	{ .pin = 13, .output_capable = true, .note = "J16_PIN7",  .layout_group = "J16", .layout_label = "GP13", .layout_row = 2, .layout_column = 0 },
-	{ .pin = 19, .output_capable = true, .note = "J16_PIN8",  .layout_group = "J16", .layout_label = "GP19", .layout_row = 2, .layout_column = 1 },
-	{ .pin = 12, .output_capable = true, .note = "J16_PIN5",  .layout_group = "J16", .layout_label = "GP12", .layout_row = 3, .layout_column = 0 },
-	{ .pin = 18, .output_capable = true, .note = "J16_PIN6",  .layout_group = "J16", .layout_label = "GP18", .layout_row = 3, .layout_column = 1 },
-	{ .pin = 11, .output_capable = true, .note = "J16_PIN3",  .layout_group = "J16", .layout_label = "GP11", .layout_row = 4, .layout_column = 0 },
-	{ .pin = 17, .output_capable = true, .note = "J16_PIN4",  .layout_group = "J16", .layout_label = "GP17", .layout_row = 4, .layout_column = 1 },
-	{ .pin = 10, .output_capable = true, .note = "J16_PIN1",  .layout_group = "J16", .layout_label = "GP10", .layout_row = 5, .layout_column = 0 },
-	{ .pin = 16, .output_capable = true, .note = "J16_PIN2",  .layout_group = "J16", .layout_label = "GP16", .layout_row = 5, .layout_column = 1 },
-};
-
-const size_t linkr_debugger_safe_gpio_count = ARRAY_SIZE_LOCAL(linkr_debugger_safe_gpios);
 
 static bool streq(const char *a, const char *b)
 {
@@ -187,30 +224,6 @@ bool linkr_debugger_format_gpio_name(uint8_t pin, char *buf, size_t len)
 	return written > 0 && (size_t)written < len;
 }
 
-bool linkr_debugger_parse_vin_route(const char *arg, enum linkr_debugger_vin_route *route)
-{
-	if (arg == NULL || route == NULL) {
-		return false;
-	}
-
-	if (streq(arg, "1.8v")) {
-		*route = LINKR_DEBUGGER_VIN_ROUTE_1V8;
-		return true;
-	}
-
-	if (streq(arg, "3.3v")) {
-		*route = LINKR_DEBUGGER_VIN_ROUTE_3V3;
-		return true;
-	}
-
-	return false;
-}
-
-const char *linkr_debugger_vin_route_to_string(enum linkr_debugger_vin_route route)
-{
-	return route == LINKR_DEBUGGER_VIN_ROUTE_1V8 ? "1.8v" : "3.3v";
-}
-
 bool linkr_debugger_parse_tf_wp_route(const char *arg, enum linkr_debugger_tf_wp_route *route)
 {
 	if (arg == NULL || route == NULL) {
@@ -235,32 +248,6 @@ const char *linkr_debugger_tf_wp_route_to_string(enum linkr_debugger_tf_wp_route
 	return route == LINKR_DEBUGGER_TF_WP_ROUTE_PROTECTED ? "protected" : "writable";
 }
 
-int linkr_debugger_vin_route_microvolt(enum linkr_debugger_vin_route route)
-{
-	return route == LINKR_DEBUGGER_VIN_ROUTE_1V8 ?
-	       LINKR_DEBUGGER_VIN_1V8_UV : LINKR_DEBUGGER_VIN_3V3_UV;
-}
-
-bool linkr_debugger_vin_route_from_microvolt(int32_t microvolt,
-					    enum linkr_debugger_vin_route *route)
-{
-	if (route == NULL) {
-		return false;
-	}
-
-	if (microvolt == LINKR_DEBUGGER_VIN_1V8_UV) {
-		*route = LINKR_DEBUGGER_VIN_ROUTE_1V8;
-		return true;
-	}
-
-	if (microvolt == LINKR_DEBUGGER_VIN_3V3_UV) {
-		*route = LINKR_DEBUGGER_VIN_ROUTE_3V3;
-		return true;
-	}
-
-	return false;
-}
-
 bool linkr_debugger_rail_initial_enabled(const struct linkr_debugger_rail_desc *rail)
 {
 	return rail != NULL && rail->controllable && rail->always_on;
@@ -273,6 +260,99 @@ bool linkr_debugger_rail_state_allowed(const struct linkr_debugger_rail_desc *ra
 	}
 
 	return !rail->always_on || enabled;
+}
+
+bool linkr_debugger_rail_is_port_vbus(const struct linkr_debugger_rail_desc *rail)
+{
+	return rail != NULL && rail->role == LINKR_DEBUGGER_RAIL_ROLE_PORT_VBUS &&
+	       rail->backfeed_capable;
+}
+
+bool linkr_debugger_port_desired_cleared_by_parent_off(
+	const struct linkr_debugger_rail_desc *rail)
+{
+	/* An explicit parent off cancels desired for bidirectional port VBUS
+	 * rails only: the external connector can source into the tree, so a
+	 * pending desire must not survive a deliberate parent shutdown.
+	 * Ordinary child rails keep their desired state across parent loss.
+	 */
+	return linkr_debugger_rail_is_port_vbus(rail);
+}
+
+const char *linkr_debugger_rail_effective_name(
+	enum linkr_debugger_rail_effective_state effective)
+{
+	switch (effective) {
+	case LINKR_DEBUGGER_RAIL_EFFECTIVE_ON:
+		return "on";
+	case LINKR_DEBUGGER_RAIL_EFFECTIVE_BLOCKED:
+		return "blocked";
+	case LINKR_DEBUGGER_RAIL_EFFECTIVE_OFF:
+	default:
+		return "off";
+	}
+}
+
+const char *linkr_debugger_backfeed_state_name(enum linkr_debugger_backfeed_state backfeed)
+{
+	switch (backfeed) {
+	case LINKR_DEBUGGER_BACKFEED_DETECTED:
+		return "detected";
+	case LINKR_DEBUGGER_BACKFEED_POSSIBLE:
+		return "possible";
+	case LINKR_DEBUGGER_BACKFEED_UNKNOWN:
+	default:
+		return "unknown";
+	}
+}
+
+struct linkr_debugger_port_state linkr_debugger_port_state_resolve(
+	bool desired, bool requested, bool parent_sourcing, bool backfeed_detected)
+{
+	struct linkr_debugger_port_state state = {
+		.desired = desired,
+		.requested = requested,
+		.effective = LINKR_DEBUGGER_RAIL_EFFECTIVE_OFF,
+		.backfeed = backfeed_detected ? LINKR_DEBUGGER_BACKFEED_DETECTED :
+						LINKR_DEBUGGER_BACKFEED_POSSIBLE,
+	};
+
+	if (requested && parent_sourcing && !backfeed_detected) {
+		state.effective = LINKR_DEBUGGER_RAIL_EFFECTIVE_ON;
+	} else if (desired) {
+		state.effective = LINKR_DEBUGGER_RAIL_EFFECTIVE_BLOCKED;
+	}
+	return state;
+}
+
+bool linkr_debugger_port_request_allowed(bool desired, bool parent_sourcing,
+					 bool backfeed_detected)
+{
+	return desired && parent_sourcing && !backfeed_detected;
+}
+
+size_t linkr_debugger_rail_children(
+	const struct linkr_debugger_rail_desc *parent,
+	const struct linkr_debugger_rail_desc **children, size_t capacity)
+{
+	size_t count = 0U;
+
+	if (parent == NULL) {
+		return 0U;
+	}
+
+	for (size_t i = 0; i < linkr_debugger_rail_count; i++) {
+		const struct linkr_debugger_rail_desc *child = &linkr_debugger_rails[i];
+
+		if (child->parent == NULL || !streq(child->parent, parent->name)) {
+			continue;
+		}
+		if (children != NULL && count < capacity) {
+			children[count] = child;
+		}
+		count++;
+	}
+	return count;
 }
 
 bool linkr_debugger_heartbeat_step(struct linkr_debugger_heartbeat_state *state,

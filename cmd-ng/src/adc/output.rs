@@ -1,6 +1,6 @@
 use crate::json_contract::{parse_envelope, EnvelopeError};
 
-use super::{transform_response, AdcKind};
+use super::{transform_response, AdcKind, AdcRole};
 
 pub fn write_json(output: &str, command: &str) -> Result<String, EnvelopeError> {
     let envelope = parse_envelope(output, true)?;
@@ -32,6 +32,15 @@ pub fn write_text(output: &str, verbose: bool) -> Result<String, String> {
             if !reading.signal.is_empty() {
                 parts.push(format!("signal={}", reading.signal));
             }
+            if let Some(role) = reading.role {
+                parts.push(format!("role={}", role.as_str()));
+            }
+            if !reading.label.is_empty() {
+                parts.push(format!("label={}", reading.label));
+            }
+            if !reading.note.is_empty() {
+                parts.push(format!("note={}", reading.note));
+            }
             if let Some(power_enabled) = reading.power_enabled {
                 parts.push(format!(
                     "power={}",
@@ -46,18 +55,28 @@ pub fn write_text(output: &str, verbose: bool) -> Result<String, String> {
                 parts.push(format!("current_ua={current_ua}"));
             }
             if let Some(voltage_uv) = reading.voltage_uv {
+                let field = if reading.role == Some(AdcRole::PdInput) {
+                    "source_voltage"
+                } else {
+                    "voltage"
+                };
                 parts.push(format!(
-                    "voltage={}",
+                    "{field}={}",
                     voltage_text_from_microvolts(voltage_uv)
                 ));
-                parts.push(format!("voltage_uv={voltage_uv}"));
+                parts.push(format!("{field}_uv={voltage_uv}"));
             }
             match reading.raw {
                 Some(raw) => parts.push(format!("raw={raw}")),
                 None => parts.push("raw=null".to_string()),
             }
             if let Some(mv) = reading.mv {
-                parts.push(format!("mv={mv}"));
+                let field = if reading.kind == AdcKind::Voltage {
+                    "pad_mv"
+                } else {
+                    "mv"
+                };
+                parts.push(format!("{field}={mv}"));
             }
             if let Some(ma_est) = reading.ma_est {
                 parts.push(format!("ma_est={ma_est}"));
@@ -68,11 +87,20 @@ pub fn write_text(output: &str, verbose: bool) -> Result<String, String> {
 
         if let Some(current_ua) = reading.current_ua {
             match reading.kind {
-                AdcKind::Current => lines.push(format!(
-                    "{}={}",
-                    reading.name,
-                    current_text_from_microamps(current_ua)
-                )),
+                AdcKind::Current => {
+                    let mut text = format!(
+                        "{}={}",
+                        reading.name,
+                        current_text_from_microamps(current_ua)
+                    );
+                    if let Some(voltage_uv) = reading.voltage_uv {
+                        text.push_str(&format!(
+                            " voltage={}",
+                            voltage_text_from_microvolts(voltage_uv)
+                        ));
+                    }
+                    lines.push(text);
+                }
                 AdcKind::Voltage => {}
             }
         } else {
@@ -84,11 +112,18 @@ pub fn write_text(output: &str, verbose: bool) -> Result<String, String> {
                 }
                 AdcKind::Voltage => {
                     if let Some(voltage_uv) = reading.voltage_uv {
-                        lines.push(format!(
+                        let mut text = format!(
                             "{}={}",
                             reading.name,
                             voltage_text_from_microvolts(voltage_uv)
-                        ));
+                        );
+                        for metadata in [&reading.label, &reading.note] {
+                            if !metadata.is_empty() {
+                                text.push(' ');
+                                text.push_str(metadata);
+                            }
+                        }
+                        lines.push(text);
                     }
                 }
             }

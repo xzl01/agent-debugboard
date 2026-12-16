@@ -51,6 +51,7 @@ type AdcDiagnostics = {
 type AdcReadingBase = AdcDiagnostics & {
   readonly name: string;
   readonly signal: string;
+  readonly note?: string;
   readonly value: number;
 };
 
@@ -58,11 +59,46 @@ export type CurrentAdcReading = AdcReadingBase & {
   readonly kind: "current";
   readonly unit: "uA";
   readonly power_enabled: boolean;
+  readonly voltage_valid?: boolean;
+  readonly voltage_uv?: number;
 };
+
+export interface PdStatus {
+  available: boolean;
+  mode: 0 | 1;
+  voltage_mv: number;
+  gear: number;
+  pps_mv: number;
+  pd: boolean;
+  qc2: boolean;
+  qc3: boolean;
+  bc: boolean;
+  epr: boolean;
+  avs: boolean;
+  max_current_ma: number;
+  last_error: number;
+  protocol: string;
+  board_max_voltage_mv: number;
+  capabilities_valid: boolean;
+  fixed_profiles: readonly { voltage_mv: number; max_current_ma: number }[];
+  pps_ranges: readonly {
+    min_voltage_mv: number;
+    max_voltage_mv: number;
+    step_mv: number;
+    max_current_ma: number;
+  }[];
+  avs_ranges: readonly {
+    min_voltage_mv: number;
+    max_voltage_mv: number;
+    step_mv: number;
+    max_power_w: number;
+  }[];
+}
 
 export type VoltageAdcReading = AdcReadingBase & {
   readonly kind: "voltage";
   readonly unit: "uV";
+  readonly role?: "pd_input" | "native";
 };
 
 export type AdcReading = CurrentAdcReading | VoltageAdcReading;
@@ -150,6 +186,37 @@ export interface SafeGpio {
   layoutColumn?: number;
 }
 
+export interface GpioLayoutGroupMetadata {
+  name: string;
+  // Unknown edges are retained at the boundary, but claim no board geometry.
+  edge: string;
+  order: number;
+}
+
+/** Physical connector metadata, never inferred from the live GPIO subset. */
+export interface GpioPhysicalCell {
+  readonly pinNumber: number;
+  readonly row: number;
+  readonly column: number;
+  readonly label: string;
+  readonly signal: string;
+  readonly role: string;
+  readonly controllable: boolean;
+  readonly outputCapable: boolean;
+  readonly gpioName?: string;
+}
+
+export interface GpioPhysicalGroup extends GpioLayoutGroupMetadata {
+  readonly rows: number;
+  readonly columns: number;
+  readonly cells: readonly GpioPhysicalCell[];
+}
+
+export interface GpioPhysicalLayout {
+  readonly view: "component-top";
+  readonly groups: readonly GpioPhysicalGroup[];
+}
+
 export interface WatchdogStatus {
   supported: boolean;
   automatic: boolean;
@@ -207,9 +274,11 @@ export interface BoardSnapshot {
   powerOutputs: PowerOutput[];
   switches: SwitchState;
   gpios: SafeGpio[];
+  gpioLayoutGroups: GpioLayoutGroupMetadata[];
   watchdog: WatchdogStatus;
   monitoring: BoardMonitoring;
   adc: readonly AdcReading[];
+  pd?: PdStatus;
   config?: PersistentConfigSummary;
 }
 
