@@ -152,6 +152,10 @@ int64_t json_obj_parse(char *payload, size_t len,
 			char direction[8];
 			int level;
 
+			if (strcmp(object, "{\"direction\":\"output\"}") == 0) {
+				strcpy((char *)value + descr[0].offset, "output");
+				return BIT64(0);
+			}
 			if (sscanf(object, "{\"direction\":\"%7[^\"]\",\"value\":%d}%n", direction,
 				   &level, &consumed) != 2 ||
 			    consumed == 0) {
@@ -901,6 +905,8 @@ static void test_handlers_share_workspace_until_synchronous_send_finishes(void)
 		{ "/api/v1/net", HTTP_GET, HTTP_200_OK },
 		{ "/api/v1/live-sessions", HTTP_GET, HTTP_400_BAD_REQUEST },
 		{ "/api/v1/live-sessions/1", HTTP_GET, HTTP_404_NOT_FOUND },
+		{ "/api/v1/live-sessions/1x", HTTP_GET, HTTP_400_BAD_REQUEST },
+		{ "/api/v1/live-sessions/4294967296", HTTP_GET, HTTP_400_BAD_REQUEST },
 		{ "/api/v1/live-sessions/1", HTTP_DELETE, HTTP_500_INTERNAL_SERVER_ERROR },
 	};
 	char sent[LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ];
@@ -1946,12 +1952,13 @@ static void test_task_resources_methods_types_and_exact_fallback_routes(void)
 	static const enum http_method methods[] = {
 		HTTP_GET, HTTP_HEAD, HTTP_POST, HTTP_PUT, HTTP_DELETE,
 	};
-	struct http_header header = {
-		.name = "Content-Type", .value = LINKR_DEBUGGER_TASK_MUTATION_CONTENT_TYPE,
+	struct http_header headers[] = {
+		{ .name = "Host", .value = "10.0.0.1" },
+		{ .name = "Content-Type", .value = LINKR_DEBUGGER_TASK_MUTATION_CONTENT_TYPE },
 	};
 	struct http_request_ctx request = {
 		.data = (char *)task_test_mutation, .data_len = task_test_mutation_len,
-		.headers = &header, .header_count = 1U, .headers_status = HTTP_HEADER_STATUS_OK,
+		.headers = headers, .header_count = ARRAY_SIZE(headers), .headers_status = HTTP_HEADER_STATUS_OK,
 	};
 
 	assert(ARRAY_SIZE(task_test_resources) == 8U);
@@ -1963,7 +1970,7 @@ static void test_task_resources_methods_types_and_exact_fallback_routes(void)
 		assert(detail->common.type == HTTP_RESOURCE_TYPE_DYNAMIC);
 		assert(detail->common.bitmask_of_supported_http_methods == BIT(task_test_resources[i].method));
 		assert(strcmp(detail->common.content_type, task_test_resources[i].content_type) == 0);
-		assert(detail->cb == linkr_debugger_task_http_handle);
+		assert(detail->cb == guarded_linkr_debugger_task_http_handle);
 		assert(*(const enum linkr_debugger_task_http_route *)detail->user_data ==
 		       task_test_resources[i].route);
 		for (size_t fallback = 0U; fallback < 2U; fallback++) {
@@ -2516,6 +2523,55 @@ static void test_control_body_transaction_boundaries(void)
 	}
 }
 
+static void test_board_headers_and_gpio_validation(void)
+{
+	struct http_client_ctx client = { .method = HTTP_PUT };
+	struct http_header headers[] = {
+		{ .name = "Host", .value = "10.0.0.1" },
+		{ .name = "Origin", .value = "http://10.0.0.1:80" },
+	};
+	struct http_request_ctx req = {
+		.headers = headers, .header_count = 2U, .headers_status = HTTP_HEADER_STATUS_OK,
+	};
+	struct http_response_ctx rsp = { 0 };
+	char body[] = "{\"direction\":\"output\",\"value\":1}";
+
+	reset_test();
+	strcpy(client.url_buffer, "/api/v1/gpio/GP13");
+	assert(board_headers_allowed(&req));
+	req.header_count = 1U;
+	assert(board_headers_allowed(&req));
+	req.headers_status = HTTP_HEADER_STATUS_DROPPED;
+	assert(!board_headers_allowed(&req));
+	req.headers_status = HTTP_HEADER_STATUS_OK;
+	headers[0].value = "10.0.0.11";
+	assert(!board_headers_allowed(&req));
+	headers[0].value = "10.0.0.1";
+	req.header_count = 2U;
+	headers[1] = headers[0];
+	assert(!board_headers_allowed(&req));
+	headers[1] = (struct http_header){ .name = "Origin", .value = "http://example.invalid" };
+	assert(guarded_linkr_debugger_http_route_request(&client, HTTP_SERVER_REQUEST_DATA_MORE,
+							&req, &rsp, NULL) == 0);
+	req = (struct http_request_ctx){ .data = body, .data_len = strlen(body) };
+	assert(guarded_linkr_debugger_http_route_request(&client, HTTP_SERVER_REQUEST_DATA_FINAL,
+							&req, &rsp, NULL) == 0);
+	assert(rsp.status == HTTP_403_FORBIDDEN && mutation_calls() == 0U);
+	assert(guarded_linkr_debugger_http_route_request(&client, HTTP_SERVER_TRANSACTION_COMPLETE,
+							&req, &rsp, NULL) == 0);
+
+	route(&client, HTTP_SERVER_REQUEST_DATA_FINAL, "{\"direction\":\"output\"}", &rsp);
+	assert(rsp.status == HTTP_400_BAD_REQUEST && mutation_calls() == 0U);
+	route(&client, HTTP_SERVER_TRANSACTION_COMPLETE, NULL, &rsp);
+	route(&client, HTTP_SERVER_REQUEST_DATA_FINAL, "{\"direction\":\"output\",\"value\":2}", &rsp);
+	assert(rsp.status == HTTP_400_BAD_REQUEST && mutation_calls() == 0U);
+	route(&client, HTTP_SERVER_TRANSACTION_COMPLETE, NULL, &rsp);
+	strcpy(client.url_buffer, "/api/v1/gpio/GP13?view=1");
+	route(&client, HTTP_SERVER_REQUEST_DATA_FINAL, body, &rsp);
+	assert(rsp.status == HTTP_200_OK && mutation_calls() == 1U);
+	route(&client, HTTP_SERVER_TRANSACTION_COMPLETE, NULL, &rsp);
+}
+
 static void test_gpio_uses_real_error_mapping(void)
 {
 	static const struct {
@@ -2558,6 +2614,7 @@ int main(void)
 	test_net_pd_use_the_same_complete_object_guard();
 	test_json_container_types_depth_and_quoted_delimiters();
 	test_control_body_transaction_boundaries();
+	test_board_headers_and_gpio_validation();
 	test_gpio_uses_real_error_mapping();
 	test_shared_json_workspace_static_ram_contract();
 	test_handlers_share_workspace_until_synchronous_send_finishes();

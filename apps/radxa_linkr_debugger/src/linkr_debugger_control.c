@@ -146,6 +146,8 @@ BUILD_ASSERT(DT_NODE_HAS_STATUS(CURRENT_VDD_5V_NODE, okay));
 #define HAS_HEARTBEAT_LED 0
 #endif
 
+static const struct gpio_dt_spec sd_select = GPIO_DT_SPEC_GET(ZEPHYR_USER_NODE, sd_select_gpios);
+static const struct gpio_dt_spec tf_wp = GPIO_DT_SPEC_GET(ZEPHYR_USER_NODE, tf_wp_gpios);
 static const struct device *const gpio0 = DEVICE_DT_GET(GPIO0_NODE);
 static const struct device *const watchdog_dev = DEVICE_DT_GET_OR_NULL(WATCHDOG_NODE);
 static bool regulator_states[REGULATOR_STATE_CAPACITY];
@@ -373,7 +375,7 @@ static int configure_regulator_defaults(void)
 static int configure_sd_default(void)
 {
 	linkr_debugger_sd_route = LINKR_DEBUGGER_SD_ROUTE_TARGET;
-	return gpio_pin_configure(gpio0, 4, GPIO_OUTPUT_ACTIVE);
+	return gpio_pin_configure_dt(&sd_select, GPIO_OUTPUT_ACTIVE);
 }
 
 static int configure_tf_wp_default(void)
@@ -381,7 +383,7 @@ static int configure_tf_wp_default(void)
 	/* Writable = GPIO22 high: Q12 pulls GL3224 SD_WP low, which the reader
 	 * treats as writable. Released SD_WP is treated as read-only. */
 	linkr_debugger_tf_wp_route = LINKR_DEBUGGER_TF_WP_ROUTE_WRITABLE;
-	return gpio_pin_configure(gpio0, 22, GPIO_OUTPUT_ACTIVE);
+	return gpio_pin_configure_dt(&tf_wp, GPIO_OUTPUT_ACTIVE);
 }
 
 static void linkr_debugger_gpio_apply_safe_drive_strength(const struct linkr_debugger_safe_gpio_desc *desc)
@@ -1025,7 +1027,7 @@ int linkr_debugger_control_init(void)
 {
 	int ret;
 
-	if (!device_is_ready(gpio0)) {
+	if (!gpio_is_ready_dt(&sd_select)) {
 		return -ENODEV;
 	}
 
@@ -1432,7 +1434,7 @@ int linkr_debugger_sd_route_set(enum linkr_debugger_sd_route route)
 	}
 
 	k_mutex_lock(&linkr_debugger_control_lock, K_FOREVER);
-	ret = gpio_pin_set(gpio0, 4, route == LINKR_DEBUGGER_SD_ROUTE_TARGET ? 1 : 0);
+	ret = gpio_pin_set_dt(&sd_select, route == LINKR_DEBUGGER_SD_ROUTE_TARGET ? 1 : 0);
 	if (ret < 0) {
 		k_mutex_unlock(&linkr_debugger_control_lock);
 		return ret;
@@ -1449,12 +1451,12 @@ int linkr_debugger_tf_wp_route_set(enum linkr_debugger_tf_wp_route route)
 {
 	int ret;
 
-	if (!device_is_ready(gpio0)) {
+	if (!gpio_is_ready_dt(&tf_wp)) {
 		return -ENODEV;
 	}
 
 	k_mutex_lock(&linkr_debugger_control_lock, K_FOREVER);
-	ret = gpio_pin_set(gpio0, 22, route == LINKR_DEBUGGER_TF_WP_ROUTE_WRITABLE ? 1 : 0);
+	ret = gpio_pin_set_dt(&tf_wp, route == LINKR_DEBUGGER_TF_WP_ROUTE_WRITABLE ? 1 : 0);
 	if (ret < 0) {
 		k_mutex_unlock(&linkr_debugger_control_lock);
 		return ret;

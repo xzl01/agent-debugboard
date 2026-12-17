@@ -10,6 +10,8 @@
 
 #include <stdint.h>
 
+/* HTTP server callbacks only. Response is consumed before the next dispatch. */
+uint8_t *linkr_debugger_http_response_buffer(void);
 void linkr_debugger_http_init(void);
 void linkr_debugger_http_publish_state_change(void);
 int linkr_debugger_http_listener_fd(void);

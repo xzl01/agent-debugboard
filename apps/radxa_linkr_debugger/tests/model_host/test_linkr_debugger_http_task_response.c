@@ -6,6 +6,7 @@
  */
 
 #include "../../src/linkr_debugger_http_task_response.h"
+#include "../../src/linkr_debugger_json_cursor.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -87,6 +88,12 @@ static void test_mutation_and_conflict_responses(void)
 
 int main(void)
 {
+	const char bad_escape[] = { '"', '\\', '\0', '"' };
+	char decoded[8];
+	size_t length;
+
+	assert(!linkr_debugger_json_decode_complete_string(bad_escape, sizeof(bad_escape),
+							    decoded, sizeof(decoded), &length));
 	test_metadata_is_bounded_and_contains_no_raw_ir();
 	test_mutation_and_conflict_responses();
 	puts("linkr_debugger_http_task_response: all tests passed");
