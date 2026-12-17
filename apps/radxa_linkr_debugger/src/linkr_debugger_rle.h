@@ -34,6 +34,32 @@ static inline bool linkr_amp_uniform_bytes(const uint8_t *data, uint16_t len)
 	return true;
 }
 
+/* The mailbox holds at most 4096 bytes. For one-byte samples, a new
+ * record starts exactly at each transition; no run counter is required.
+ * Check the completed prefix before charging the next three-byte record.
+ */
+static inline size_t linkr_amp_byte_rle_size(const uint8_t *data, uint16_t count,
+	bool in_place)
+{
+	size_t bytes = 3U;
+
+	if (count <= bytes) {
+		return 0U;
+	}
+	if (linkr_amp_uniform_bytes(data, count)) {
+		return bytes;
+	}
+	for (uint16_t i = 1U; i < count; i++) {
+		if (data[i] != data[i - 1U]) {
+			if ((in_place && bytes > i) || bytes + 3U >= count) {
+				return 0U;
+			}
+			bytes += 3U;
+		}
+	}
+	return bytes;
+}
+
 static inline size_t sigrok_linkr_rle_size_if_smaller(
 	const uint8_t *samples,
 	uint32_t count,

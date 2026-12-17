@@ -13,6 +13,7 @@ COMPRESSION_SINGLE_BITS_RLE = 5
 COMPRESSION_PACKED_PALETTE2 = 6
 COMPRESSION_DENSE_BITS = 7
 COMPRESSION_PERIODIC = 8
+COMPRESSION_SHORT_RUNS = 9
 SIGROK_MAX_SAMPLE_PAYLOAD_BYTES = 4096
 
 
@@ -126,6 +127,20 @@ def decode_data_payload(meta: dict[str, int], sample_payload: bytes) -> bytes:
     bytes_per_sample = sigrok_bytes_per_sample(channel_mask)
     expected_len = sample_count * bytes_per_sample
     compression = int(meta["compression"])
+    if compression == COMPRESSION_SHORT_RUNS:
+        width = channel_mask.bit_count()
+        if not 2 <= width <= 7 or expected_len > SIGROK_MAX_SAMPLE_PAYLOAD_BYTES:
+            raise ValueError("SHORT_RUNS invalid DATA metadata")
+        mask = (1 << width) - 1
+        decoded = bytearray()
+        for record in sample_payload:
+            run = (record >> width) + 1
+            if len(decoded) + run > expected_len:
+                raise ValueError("SHORT_RUNS overflow")
+            decoded.extend(bytes([record & mask]) * run)
+        if len(decoded) != expected_len:
+            raise ValueError("SHORT_RUNS truncated DATA")
+        return bytes(decoded)
     if compression == COMPRESSION_PERIODIC:
         period, remainder = divmod(len(sample_payload), bytes_per_sample)
         if (remainder or not 2 <= period <= 64 or sample_count < 2 * period

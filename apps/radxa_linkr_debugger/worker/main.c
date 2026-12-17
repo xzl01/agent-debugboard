@@ -18,9 +18,8 @@ int main(void)
 		while (amp_state() != AMP_PENDING) {
 			__asm__ volatile("wfe" ::: "memory");
 		}
-		if (job->width == 1U && job->count > 3U &&
-		    linkr_amp_uniform_bytes(job->data, job->count)) {
-			job->result = 3U;
+		if (job->width == 1U) {
+			job->result = linkr_amp_byte_rle_size(job->data, job->count, job->in_place);
 		} else {
 			job->result = sigrok_linkr_rle_size_if_smaller(job->data, job->count,
 								      job->width, job->in_place);
