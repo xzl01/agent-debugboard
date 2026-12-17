@@ -82,7 +82,6 @@ struct linkr_debugger_http_switch_route_request {
 struct linkr_debugger_http_gpio_write_request {
 	char direction[8];
 	int value;
-	bool has_value;
 };
 
 struct linkr_debugger_http_net_set_request {
@@ -107,6 +106,11 @@ static struct k_work_delayable linkr_debugger_bootloader_work;
  * Keep each handler's original encoding limit, not the workspace's full size.
  */
 static uint8_t linkr_debugger_http_json_workspace[LINKR_DEBUGGER_HTTP_STATUS_JSON_BUFSZ];
+
+uint8_t *linkr_debugger_http_response_buffer(void)
+{
+	return linkr_debugger_http_json_workspace;
+}
 
 BUILD_ASSERT(LINKR_DEBUGGER_HTTP_JSON_BUFSZ == 4096U,
 	     "HTTP JSON response limit must remain 4096 bytes");
@@ -174,10 +178,11 @@ static bool linkr_debugger_http_percent_decode(const char *src, char *dst, size_
 
 	while (*src != '\0') {
 		char ch = *src++;
-		if (ch == '%' && src[0] != '\0' && src[1] != '\0') {
+		if (ch == '%') {
 			uint8_t hi;
 			uint8_t lo;
-			if (!linkr_debugger_http_hex_digit(src[0], &hi) ||
+			if (src[0] == '\0' || src[1] == '\0' ||
+			    !linkr_debugger_http_hex_digit(src[0], &hi) ||
 			    !linkr_debugger_http_hex_digit(src[1], &lo)) {
 				return false;
 			}
@@ -356,7 +361,8 @@ static int linkr_debugger_http_control_gpio(const char *identifier, const char *
 	}
 	ret = linkr_debugger_http_parse_object(body, body_len, gpio_write_request_descr,
 					       ARRAY_SIZE(gpio_write_request_descr), &req);
-	if (ret < 0) {
+	if (ret < 0 || (strcmp(req.direction, "output") == 0 &&
+			((ret & BIT(1)) == 0 || (req.value != 0 && req.value != 1)))) {
 		return -EINVAL;
 	}
 	if (parsed != NULL) {
@@ -594,7 +600,11 @@ static void linkr_debugger_http_set_redirect_response(struct http_response_ctx *
 		{ .name = "Cache-Control", .value = "no-store" },
 	};
 
-	(void)linkr_debugger_http_portal_url(portal_url, sizeof(portal_url));
+	if (linkr_debugger_http_portal_url(portal_url, sizeof(portal_url)) < 0) {
+		response_ctx->status = HTTP_500_INTERNAL_SERVER_ERROR;
+		response_ctx->final_chunk = true;
+		return;
+	}
 
 	response_ctx->status = HTTP_302_FOUND;
 	response_ctx->headers = headers;
@@ -1682,9 +1692,21 @@ static int linkr_debugger_http_handle_adc(struct http_client_ctx *client,
 		return 0;
 	}
 
-	query = strstr((char *)client->url_buffer, "channel=");
+	query = strchr((char *)client->url_buffer, '?');
+	while (query != NULL) {
+		++query;
+		if (strncmp(query, "channel=", 8U) == 0) {
+			break;
+		}
+		query = strchr(query, '&');
+	}
 	if (query != NULL) {
-		single = linkr_debugger_find_adc(query + strlen("channel="));
+		char *end = strchr(query, '&');
+
+		if (end != NULL) {
+			*end = '\0';
+		}
+		single = linkr_debugger_find_adc(query + 8U);
 		if (single == NULL) {
 			linkr_debugger_http_error(response_ctx, json_buf, env.cap, HTTP_404_NOT_FOUND,
 					     "adc", "unknown_channel", "unknown adc channel");
@@ -2018,7 +2040,7 @@ static int linkr_debugger_http_handle_gpio(struct http_client_ctx *client,
 			if (!input_requested && !output_requested) {
 				linkr_debugger_http_error(response_ctx, json_buf, env.cap,
 						     HTTP_400_BAD_REQUEST, "gpio", "invalid_request",
-						     "request must contain direction and optional value");
+						     "output requires value 0 or 1");
 				return 0;
 			}
 			gpio_error = linkr_debugger_gpio_configure_error(output_requested, ret);
@@ -2106,7 +2128,6 @@ static int linkr_debugger_http_handle_bootloader(struct http_client_ctx *client,
 		.cap = LINKR_DEBUGGER_HTTP_JSON_BUFSZ,
 	};
 
-	ARG_UNUSED(client);
 	ARG_UNUSED(request_ctx);
 	ARG_UNUSED(user_data);
 
@@ -2374,6 +2395,115 @@ HTTP_RESOURCE_DEFINE(linkr_debugger_web_linkr_logo_resource, linkr_debugger_http
 HTTP_RESOURCE_DEFINE(linkr_debugger_web_robots_resource, linkr_debugger_http_service,
 		     "/robots.txt", &linkr_debugger_web_robots_detail);
 
+#if defined(CONFIG_HTTP_SERVER_CAPTURE_HEADERS)
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(linkr_host_capture, "Host");
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(linkr_origin_capture, "Origin");
+#endif
+
+static bool board_headers_allowed(const struct http_request_ctx *request)
+{
+	char url[LINKR_DEBUGGER_NET_URL_STR_LEN + 3U];
+	bool host = false;
+	bool origin = false;
+
+	if (request->headers_status != HTTP_HEADER_STATUS_OK ||
+	    linkr_debugger_http_portal_url(url, sizeof(url)) < 0) {
+		return false;
+	}
+	url[strlen(url) - 1U] = '\0'; /* portal URL ends in / */
+	for (size_t i = 0; i < request->header_count; ++i) {
+		const struct http_header *h = &request->headers[i];
+		const char *expected;
+
+		if (strcmp(h->name, "Host") == 0 && !host) {
+			host = true;
+			expected = url + strlen("http://");
+		} else if (strcmp(h->name, "Origin") == 0 && !origin) {
+			origin = true;
+			expected = url;
+		} else if (strcmp(h->name, "Host") == 0 || strcmp(h->name, "Origin") == 0) {
+			return false;
+		} else {
+			continue;
+		}
+		size_t len = strlen(expected);
+
+		if (strncmp(h->value, expected, len) != 0 ||
+		    (h->value[len] != '\0' && strcmp(h->value + len, ":80") != 0)) {
+			return false;
+		}
+	}
+	return host;
+}
+
+/* Zephyr provides headers only on the first callback. Remember a denied
+ * request until teardown so no fragment reaches a mutation handler. */
+static bool deny_board_request(struct http_client_ctx *client, enum http_transaction_status status,
+			       const struct http_request_ctx *request, struct http_response_ctx *response)
+{
+	static struct http_client_ctx *denied[CONFIG_HTTP_SERVER_MAX_CLIENTS];
+	bool terminal = status == HTTP_SERVER_TRANSACTION_COMPLETE ||
+			status == HTTP_SERVER_TRANSACTION_ABORTED;
+	size_t slot = ARRAY_SIZE(denied);
+
+	for (size_t i = 0; i < ARRAY_SIZE(denied); ++i) {
+		if (denied[i] == client) {
+			slot = i;
+			if (terminal || request->headers != NULL) {
+				denied[i] = NULL;
+			}
+			if (terminal) {
+				return true;
+			}
+			if (request->headers == NULL) {
+				goto reject;
+			}
+			break;
+		}
+		if (denied[i] == NULL) {
+			slot = i;
+		}
+	}
+	if (terminal || request->headers == NULL ||
+	    strncmp((char *)client->url_buffer, "/api/", 5U) != 0 ||
+	    board_headers_allowed(request)) {
+		return false;
+	}
+	if (slot < ARRAY_SIZE(denied)) {
+		denied[slot] = client;
+	}
+reject:
+	if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
+		response->status = HTTP_403_FORBIDDEN;
+		response->final_chunk = true;
+	}
+	return true;
+}
+
+#define GUARDED_CALLBACK(handler) \
+	static int guarded_##handler(struct http_client_ctx *client, enum http_transaction_status status, \
+		const struct http_request_ctx *request, struct http_response_ctx *response, void *data) \
+	{ \
+		if (deny_board_request(client, status, request, response)) { \
+			return 0; \
+		} \
+		return handler(client, status, request, response, data); \
+	}
+
+GUARDED_CALLBACK(linkr_debugger_http_route_request)
+GUARDED_CALLBACK(linkr_debugger_http_handle_reboot)
+GUARDED_CALLBACK(linkr_debugger_task_http_handle)
+GUARDED_CALLBACK(linkr_debugger_config_http_handle)
+GUARDED_CALLBACK(linkr_debugger_serial_http_handle)
+#if defined(CONFIG_LINKR_DEBUGGER_OTA)
+GUARDED_CALLBACK(linkr_debugger_ota_http_handle)
+#endif
+
+static int guarded_ws_setup(int socket, struct http_request_ctx *request, void *data)
+{
+	return board_headers_allowed(request) ? linkr_debugger_ws_setup(socket, request, data) : -EACCES;
+}
+
 #define LINKR_DEBUGGER_HTTP_DYNAMIC_RESOURCE(name_, path_, methods_)                      \
 	static struct http_resource_detail_dynamic name_##_detail = {                       \
 		.common = {                                                                    \
@@ -2381,7 +2511,7 @@ HTTP_RESOURCE_DEFINE(linkr_debugger_web_robots_resource, linkr_debugger_http_ser
 			.bitmask_of_supported_http_methods = methods_,                            \
 			.content_type = "application/json",                                    \
 		},                                                                             \
-		.cb = linkr_debugger_http_route_request,                                    \
+		.cb = guarded_linkr_debugger_http_route_request,                                    \
 	};                                                                                  \
 	HTTP_RESOURCE_DEFINE(name_, linkr_debugger_http_service, path_, &name_##_detail)
 
@@ -2399,7 +2529,7 @@ static struct http_resource_detail_dynamic linkr_debugger_reboot_resource_detail
 			BIT(HTTP_PUT) | BIT(HTTP_DELETE),
 		.content_type = "application/json",
 	},
-	.cb = linkr_debugger_http_handle_reboot,
+	.cb = guarded_linkr_debugger_http_handle_reboot,
 };
 HTTP_RESOURCE_DEFINE(linkr_debugger_reboot_resource, linkr_debugger_http_service,
 		     "/api/v1/reboot", &linkr_debugger_reboot_resource_detail);
@@ -2411,7 +2541,7 @@ static struct http_resource_detail_dynamic fallback_resource_detail = {
 			BIT(HTTP_POST) | BIT(HTTP_DELETE),
 		.content_type = "application/json",
 	},
-	.cb = linkr_debugger_http_route_request,
+	.cb = guarded_linkr_debugger_http_route_request,
 };
 
 /* Matching is exact (RESOURCE_WILDCARD is disabled): children still select the
@@ -2436,7 +2566,7 @@ HTTP_RESOURCE_DEFINE(linkr_debugger_gpio_resource, linkr_debugger_http_service, 
 			.bitmask_of_supported_http_methods = methods_,                          \
 			.content_type = content_type_,                                          \
 		},                                                                              \
-		.cb = linkr_debugger_task_http_handle,                                          \
+		.cb = guarded_linkr_debugger_task_http_handle,                                          \
 		.user_data = (void *)&name_##_route,                                            \
 	};                                                                                      \
 	HTTP_RESOURCE_DEFINE(name_, linkr_debugger_http_service, path_, &name_##_detail)
@@ -2489,7 +2619,7 @@ static const struct {
 			.bitmask_of_supported_http_methods = methods_,                                 \
 			.content_type = "application/json",                                          \
 		},                                                                                   \
-		.cb = linkr_debugger_ota_http_handle,                                                \
+		.cb = guarded_linkr_debugger_ota_http_handle,                                                \
 		.user_data = (void *)&name_##_route,                                                  \
 	};                                                                                       \
 	HTTP_RESOURCE_DEFINE(name_, linkr_debugger_http_service, path_, &name_##_detail)
@@ -2512,7 +2642,7 @@ LINKR_DEBUGGER_OTA_RESOURCE(linkr_debugger_ota_confirm_resource, "/api/v1/ota/co
 			.bitmask_of_supported_http_methods = methods_,                                    \
 			.content_type = "application/json",                                             \
 		},                                                                                      \
-		.cb = linkr_debugger_config_http_handle,                                               \
+		.cb = guarded_linkr_debugger_config_http_handle,                                               \
 		.user_data = (void *)&name_##_route,                                                  \
 	};                                                                                          \
 	HTTP_RESOURCE_DEFINE(name_, linkr_debugger_http_service, path_, &name_##_detail)
@@ -2529,7 +2659,7 @@ LINKR_DEBUGGER_CONFIG_HTTP_RESOURCE(linkr_debugger_config_resource, "/api/v1/con
 			.bitmask_of_supported_http_methods = methods_,                           \
 			.content_type = "application/json",                                    \
 		},                                                                               \
-		.cb = linkr_debugger_serial_http_handle,                                      \
+		.cb = guarded_linkr_debugger_serial_http_handle,                                      \
 		.user_data = (void *)&name_##_route,                                          \
 	};                                                                                   \
 	HTTP_RESOURCE_DEFINE(name_, linkr_debugger_http_service, path_, &name_##_detail)
@@ -2551,7 +2681,7 @@ static uint8_t linkr_debugger_ws_resource_slots[LINKR_DEBUGGER_WS_MAX_CLIENTS] =
 			.type = HTTP_RESOURCE_TYPE_WEBSOCKET,                                        \
 			.bitmask_of_supported_http_methods = BIT(HTTP_GET),                          \
 		},                                                                                \
-		.cb = linkr_debugger_ws_setup,                                                       \
+		.cb = guarded_ws_setup,                                                       \
 		.data_buffer = linkr_debugger_ws_resource_buffers[slot_],                            \
 		.data_buffer_len = sizeof(linkr_debugger_ws_resource_buffers[slot_]),                \
 		.user_data = &linkr_debugger_ws_resource_slots[slot_],                               \
@@ -2992,7 +3122,7 @@ static int linkr_debugger_http_handle_live_sessions(struct http_client_ctx *clie
 	struct linkr_debugger_ws_session_info info = { 0 };
 	char ws_url[96];
 	char *path;
-	uint32_t session_id;
+	uint32_t session_id = 0U;
 	int ret;
 
 	ARG_UNUSED(request_ctx);
@@ -3003,6 +3133,22 @@ static int linkr_debugger_http_handle_live_sessions(struct http_client_ctx *clie
 	}
 
 	path = strchr((char *)client->url_buffer + strlen("/api/v1/live-sessions"), '/');
+	if (client->method == HTTP_GET || client->method == HTTP_DELETE) {
+		for (const char *p = path ? path + 1 : ""; *p; ++p) {
+			unsigned int digit = (unsigned int)(*p - '0');
+
+			if (digit > 9U || session_id > (UINT32_MAX - digit) / 10U) {
+				session_id = 0U;
+				break;
+			}
+			session_id = session_id * 10U + digit;
+		}
+		if (session_id == 0U) {
+			linkr_debugger_http_error(response_ctx, json_buf, env.cap, HTTP_400_BAD_REQUEST,
+					     "live-sessions", "invalid_session_id", "invalid session id");
+			return 0;
+		}
+	}
 
 	switch (client->method) {
 	case HTTP_POST:
@@ -3041,13 +3187,6 @@ static int linkr_debugger_http_handle_live_sessions(struct http_client_ctx *clie
 		return 0;
 
 	case HTTP_GET:
-		if (path == NULL || *(path + 1) == '\0') {
-			linkr_debugger_http_error(response_ctx, json_buf, env.cap, HTTP_400_BAD_REQUEST,
-					     "live-sessions", "missing_session_id",
-					     "missing session id in URL");
-			return 0;
-		}
-		session_id = (uint32_t)strtoul(path + 1, NULL, 10);
 		ret = linkr_debugger_ws_session_lookup(session_id, &info);
 		if (ret < 0) {
 			linkr_debugger_http_error(response_ctx, json_buf, env.cap, HTTP_404_NOT_FOUND,
@@ -3073,13 +3212,6 @@ static int linkr_debugger_http_handle_live_sessions(struct http_client_ctx *clie
 		return 0;
 
 	case HTTP_DELETE:
-		if (path == NULL || *(path + 1) == '\0') {
-			linkr_debugger_http_error(response_ctx, json_buf, env.cap, HTTP_400_BAD_REQUEST,
-					     "live-sessions", "missing_session_id",
-					     "missing session id in URL");
-			return 0;
-		}
-		session_id = (uint32_t)strtoul(path + 1, NULL, 10);
 		ret = linkr_debugger_ws_session_delete(session_id);
 		if (ret == -ENOENT) {
 			linkr_debugger_http_error(response_ctx, json_buf, env.cap, HTTP_404_NOT_FOUND,
@@ -3197,6 +3329,16 @@ static int linkr_debugger_http_route_request(struct http_client_ctx *client,
 	static const enum linkr_debugger_serial_http_route serial_config_route =
 		LINKR_DEBUGGER_SERIAL_HTTP_ROUTE_CONFIG;
 
+	/* Only ADC consumes query parameters. Keep resource identifiers separate. */
+	if (strncmp(path, "/api/v1/", 8U) == 0 &&
+	    !linkr_debugger_http_path_matches(path, "/api/v1/adc/read", false)) {
+		char *query = strchr(path, '?');
+
+		if (query != NULL) {
+			*query = '\0';
+		}
+	}
+
 	/* Teardown owns the client key, independent of the current method/path.
 	 * Keep rejected/consumed tombstones until this terminal callback, never a
 	 * timeout or an error MORE: trailing FINAL still belongs to the old body.
@@ -3254,7 +3396,7 @@ static int linkr_debugger_http_route_request(struct http_client_ctx *client,
 			struct http_resource_detail_dynamic *detail =
 				linkr_debugger_task_http_resources[i].detail;
 
-			return detail->cb(client, status, request_ctx, response_ctx,
+			return linkr_debugger_task_http_handle(client, status, request_ctx, response_ctx,
 					  detail->user_data);
 		}
 	}
@@ -3311,7 +3453,7 @@ static int linkr_debugger_http_route_request(struct http_client_ctx *client,
 		return 0;
 	}
 
-	linkr_debugger_http_error(response_ctx, (uint8_t *)client->buffer, sizeof(client->buffer),
+	linkr_debugger_http_error(response_ctx, linkr_debugger_http_json_workspace, LINKR_DEBUGGER_HTTP_JSON_BUFSZ,
 			     HTTP_404_NOT_FOUND, "http", "not_found", "unknown API path");
 	return 0;
 }

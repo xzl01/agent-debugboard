@@ -797,6 +797,55 @@ static void test_test_and_reboot_handoff_do_not_leak(void)
 	run_reboot_work();
 }
 
+static void rejected_upload(struct http_client_ctx *client, size_t count,
+			    enum http_status expected, const char *code)
+{
+	struct http_response_ctx response;
+	const uint8_t data = 0U;
+
+	init_client(client, "/api/v1/ota/upload", HTTP_POST);
+	call_ota(client, HTTP_SERVER_REQUEST_DATA_MORE, good_headers, count,
+		 HTTP_HEADER_STATUS_OK, &data, 1U, &response);
+	assert(!response.final_chunk && response.body_len == 0U);
+	call_ota(client, HTTP_SERVER_REQUEST_DATA_FINAL, NULL, 0U,
+		 HTTP_HEADER_STATUS_OK, &data, 1U, &response);
+	assert(response.status == expected);
+	assert_response_contains(&response, code);
+	call_ota(client, HTTP_SERVER_TRANSACTION_COMPLETE, NULL, 0U,
+		 HTTP_HEADER_STATUS_OK, NULL, 0U, &response);
+}
+
+static void test_rejected_upload_preserves_state(void)
+{
+	struct http_client_ctx client;
+	struct http_response_ctx response;
+
+	reset_fixture();
+	prepare_verified_upload();
+	rejected_upload(&client, 0U, HTTP_415_UNSUPPORTED_MEDIA_TYPE, "unsupported_content_type");
+	call_confirm_route(&response);
+	assert(response.status == HTTP_409_CONFLICT && fake_confirm_call_count == 0);
+	call_status_route(&client, &response);
+	assert_response_contains(&response, "\"state\":\"verified\"");
+	call_test_route(&response);
+	assert(response.status == HTTP_202_ACCEPTED);
+	rejected_upload(&client, 3U, HTTP_409_CONFLICT, "upload_in_progress");
+	call_confirm_route(&response);
+	assert(response.status == HTTP_409_CONFLICT && fake_confirm_call_count == 0);
+	run_reboot_work();
+	assert(fake_reboot_count == 1);
+	assert_owner_recoverable();
+
+	reset_fixture();
+	fake_check_result = -EIO;
+	run_final_upload(HTTP_400_BAD_REQUEST, 4U);
+	call_status_route(&client, &response);
+	assert_response_contains(&response, "flash_check_failed");
+	assert(linkr_debugger_flash_arbiter_try_acquire(LINKR_DEBUGGER_FLASH_OWNER_CONFIG));
+	rejected_upload(&client, 3U, HTTP_409_CONFLICT, "flash_busy");
+	assert(linkr_debugger_flash_arbiter_release(LINKR_DEBUGGER_FLASH_OWNER_CONFIG));
+}
+
 static void test_manual_confirm_ownership(void)
 {
 	struct http_response_ctx response;
@@ -884,6 +933,11 @@ static void test_auto_confirm_ownership_and_retry(void)
 	fake_confirm_result = -EIO;
 	run_auto_confirm_work();
 	assert(fake_confirm_call_count == 1);
+	assert(fake_auto_confirm_schedule_count == 1);
+	run_auto_confirm_work();
+	run_auto_confirm_work();
+	assert(fake_confirm_call_count == 3);
+	assert(fake_auto_confirm_schedule_count == 2);
 	assert(fake_marker_present);
 	assert_owner_recoverable();
 
@@ -969,6 +1023,7 @@ int main(void)
 	test_confirm_does_not_release_active_upload();
 	test_reboot_work_serializes_with_test_setup();
 	test_test_and_reboot_handoff_do_not_leak();
+	test_rejected_upload_preserves_state();
 	test_manual_confirm_ownership();
 	test_auto_confirm_ownership_and_retry();
 	test_status_exposes_ota_test_marker();

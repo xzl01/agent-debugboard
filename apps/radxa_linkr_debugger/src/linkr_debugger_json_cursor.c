@@ -252,6 +252,9 @@ static bool json_parse_string(const char *text, size_t text_len, size_t *offset,
 			return false;
 		}
 		ch = (unsigned char)cursor.text[cursor.offset++];
+		if (ch == 0U) {
+			return false;
+		}
 		if (strchr("\"\\/", ch) != NULL) {
 			if (length + 1U >= capacity) {
 				return false;

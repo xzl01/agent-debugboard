@@ -18,6 +18,14 @@ config LINKR_DEBUGGER_LOG_LEVEL
 config REGULATOR_GPIO
 	default y if DT_HAS_REGULATOR_GPIO_ENABLED
 
+config LINKR_DEBUGGER_RAW_TCP
+	bool "Enable the transparent J4 TCP bridge on port 5555"
+	default n
+	help
+	  Only for isolated trusted hosts. This listener forwards arbitrary
+	  bytes to J4 without a handshake. CDC, WebSocket and Sigrok do not
+	  require this option.
+
 config LINKR_DEBUGGER_OTA
 	bool "RP2350 MCUboot OTA update API"
 	depends on BOARD_RPI_PICO2_RP2350A_M33_0_MCUBOOT

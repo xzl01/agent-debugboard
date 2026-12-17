@@ -47,7 +47,8 @@ struct serial_net_ws_endpoint {
 struct serial_net_tcp_endpoint {
 	struct serial_net_endpoint endpoint;
 	struct linkr_debugger_serial_sink_pending pending;
-	uint8_t rx_buffer[LINKR_DEBUGGER_SERIAL_TX_MESSAGE_MAX];
+	uint8_t rx_buffer[IS_ENABLED(CONFIG_LINKR_DEBUGGER_RAW_TCP) ?
+			  LINKR_DEBUGGER_SERIAL_TX_MESSAGE_MAX : 1U];
 	size_t rx_length;
 	int fd;
 };
@@ -698,6 +699,11 @@ static void serial_net_thread_entry(void *p1, void *p2, void *p3)
 			status.state = LINKR_DEBUGGER_SERIAL_FAULTED;
 		}
 
+		if (!IS_ENABLED(CONFIG_LINKR_DEBUGGER_RAW_TCP)) {
+			/* Keep dispatching WebSocket completions even without a listener. */
+			k_sleep(K_MSEC(SERIAL_NET_POLL_MS));
+			continue;
+		}
 		if (serial_net.listen_fd < 0 &&
 		    k_uptime_get() >= serial_net.listener_retry_at_ms) {
 			serial_net.listen_fd = serial_net_listener_open();

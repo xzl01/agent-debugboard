@@ -18,6 +18,7 @@
 #if !defined(LINKR_DEBUGGER_OTA_HOST_TEST)
 
 #include "linkr_debugger_control.h"
+#include "linkr_debugger_http.h"
 
 #include <zephyr/dfu/flash_img.h>
 #include <zephyr/dfu/mcuboot.h>
@@ -69,8 +70,7 @@ struct linkr_debugger_ota_status {
 	uint8_t upload_area_id;
 	int last_error;
 	char last_error_code[32];
-	bool current_image_confirmed;
-	int swap_type;
+	uint8_t confirm_failures;
 };
 
 static struct k_mutex linkr_debugger_ota_lock;
@@ -79,6 +79,10 @@ static struct k_work_delayable linkr_debugger_ota_auto_confirm_work;
 static struct flash_img_context linkr_debugger_ota_flash_ctx;
 static struct http_client_ctx *linkr_debugger_ota_upload_client;
 static struct http_client_ctx *linkr_debugger_ota_failed_client;
+/* The HTTP server serializes upload transactions. Keep a rejected request's
+ * result separate from the image status while draining its remaining body. */
+static const char *upload_error_code;
+static int upload_errno;
 static struct linkr_debugger_ota_status linkr_debugger_ota = {
 	.state = LINKR_DEBUGGER_OTA_STATE_IDLE,
 	.upload_area_id = 0xff,
@@ -285,15 +289,14 @@ static void linkr_debugger_ota_upload_error(struct http_response_ctx *response_c
 					    uint8_t *buf, size_t buf_len)
 {
 	enum http_status status = HTTP_400_BAD_REQUEST;
-	const char *code = linkr_debugger_ota.last_error_code[0] != '\0' ?
-			   linkr_debugger_ota.last_error_code : "upload_failed";
+	const char *code = upload_error_code;
 	const char *message = "OTA upload failed validation";
 
-	if (linkr_debugger_ota.last_error == -EBUSY) {
+	if (upload_errno == -EBUSY) {
 		status = HTTP_409_CONFLICT;
-	} else if (linkr_debugger_ota.last_error == -EFBIG) {
+	} else if (upload_errno == -EFBIG) {
 		status = HTTP_413_PAYLOAD_TOO_LARGE;
-	} else if (linkr_debugger_ota.last_error == -EPROTONOSUPPORT) {
+	} else if (upload_errno == -EPROTONOSUPPORT) {
 		status = HTTP_415_UNSUPPORTED_MEDIA_TYPE;
 		message = "OTA upload must use Content-Type application/octet-stream";
 	}
@@ -354,6 +357,13 @@ static void linkr_debugger_ota_flash_owner_release(void)
 
 static void linkr_debugger_ota_set_failed_locked(int error, const char *code)
 {
+	upload_errno = error;
+	upload_error_code = code;
+	/* A preflight failure cannot invalidate a previously verified slot. */
+	if (linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_VERIFIED) {
+		linkr_debugger_ota_flash_owner_release();
+		return;
+	}
 	linkr_debugger_ota.state = LINKR_DEBUGGER_OTA_STATE_FAILED;
 	linkr_debugger_ota.last_error = error;
 	(void)snprintk(linkr_debugger_ota.last_error_code,
@@ -400,6 +410,7 @@ static int linkr_debugger_ota_begin_locked(const struct http_request_ctx *reques
 	uint8_t sha[LINKR_DEBUGGER_OTA_SHA256_LEN];
 	int ret;
 
+	upload_error_code = "upload_in_progress";
 	if (linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_UPLOADING ||
 	    linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_PENDING_TEST ||
 	    linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_REBOOTING) {
@@ -407,6 +418,7 @@ static int linkr_debugger_ota_begin_locked(const struct http_request_ctx *reques
 	}
 	ret = linkr_debugger_ota_flash_owner_acquire();
 	if (ret < 0) {
+		upload_error_code = "flash_busy";
 		return ret;
 	}
 
@@ -440,12 +452,13 @@ static int linkr_debugger_ota_begin_locked(const struct http_request_ctx *reques
 		return ret;
 	}
 	if (expected_size > max_size) {
-		linkr_debugger_ota.expected_size = expected_size;
-		linkr_debugger_ota.max_size = max_size;
+
 		linkr_debugger_ota_set_failed_locked(-EFBIG, "image_too_large");
 		return -EFBIG;
 	}
 
+	/* Flash initialization may itself erase the slot. */
+	linkr_debugger_ota.state = LINKR_DEBUGGER_OTA_STATE_UPLOADING;
 	ret = flash_img_init(&linkr_debugger_ota_flash_ctx);
 	if (ret < 0) {
 		linkr_debugger_ota_set_failed_locked(ret, "flash_init_failed");
@@ -454,7 +467,6 @@ static int linkr_debugger_ota_begin_locked(const struct http_request_ctx *reques
 	}
 
 	memcpy(linkr_debugger_ota_expected_sha, sha, sizeof(linkr_debugger_ota_expected_sha));
-	linkr_debugger_ota.state = LINKR_DEBUGGER_OTA_STATE_UPLOADING;
 	linkr_debugger_ota.expected_size = expected_size;
 	linkr_debugger_ota.written_size = 0U;
 	linkr_debugger_ota.max_size = max_size;
@@ -501,7 +513,7 @@ static int linkr_debugger_ota_write_locked(const uint8_t *data, size_t len, bool
 
 	ret = flash_img_check(&linkr_debugger_ota_flash_ctx, &check, linkr_debugger_ota.upload_area_id);
 	if (ret < 0) {
-		linkr_debugger_ota_set_failed_locked(ret, "sha256_mismatch");
+		linkr_debugger_ota_set_failed_locked(ret, ret == -EILSEQ ? "sha256_mismatch" : "flash_check_failed");
 		linkr_debugger_ota_flash_ctx_cleanup();
 		return ret;
 	}
@@ -550,7 +562,9 @@ static int linkr_debugger_ota_encode_status(struct linkr_debugger_ota_env *env)
 
 static int linkr_debugger_ota_finish_status(struct linkr_debugger_ota_env *env)
 {
-	if (linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_FAILED) {
+	if (linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_FAILED ||
+	    (linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_PENDING_TEST &&
+	     linkr_debugger_ota.confirm_failures != 0U)) {
 		return linkr_debugger_ota_append(env, ",\"last_error\":{\"code\":\"%s\",\"errno\":%d}}\n",
 					       linkr_debugger_ota.last_error_code,
 					       linkr_debugger_ota.last_error);
@@ -701,6 +715,13 @@ static void linkr_debugger_ota_auto_confirm_work_handler(struct k_work *work)
 	if (ret < 0) {
 		linkr_debugger_watchdog_fault_injection_confirm_end();
 		linkr_debugger_ota_flash_owner_release();
+		linkr_debugger_ota.last_error = ret;
+		strcpy(linkr_debugger_ota.last_error_code, "confirm_failed");
+		if (++linkr_debugger_ota.confirm_failures < 3U) {
+			(void)k_work_reschedule(&linkr_debugger_ota_auto_confirm_work,
+				K_MSEC(LINKR_DEBUGGER_OTA_AUTO_CONFIRM_DELAY_MS *
+				       linkr_debugger_ota.confirm_failures));
+		}
 		k_mutex_unlock(&linkr_debugger_ota_lock);
 		LOG_WRN("MCUboot image auto-confirm failed: %d", ret);
 		return;
@@ -827,11 +848,13 @@ static int linkr_debugger_ota_handle_confirm(struct http_response_ctx *response_
 	int ret;
 
 	k_mutex_lock(&linkr_debugger_ota_lock, K_FOREVER);
-	if (linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_UPLOADING) {
+	linkr_debugger_ota_refresh_persistent_state_locked();
+	if (linkr_debugger_ota.state != LINKR_DEBUGGER_OTA_STATE_PENDING_TEST ||
+	    boot_is_img_confirmed() || !linkr_debugger_watchdog_ota_test_marker_present()) {
 		k_mutex_unlock(&linkr_debugger_ota_lock);
 		linkr_debugger_ota_error(response_ctx, json_buf, json_buf_len,
-					       HTTP_409_CONFLICT, "ota", "upload_in_progress",
-					       "another OTA operation is already active");
+					HTTP_409_CONFLICT, "ota", "no_pending_test",
+					"no running OTA test image to confirm");
 		return 0;
 	}
 	if (!linkr_debugger_watchdog_fault_injection_confirm_begin()) {
@@ -895,18 +918,7 @@ static int linkr_debugger_ota_handle_upload(struct http_client_ctx *client,
 	};
 	int ret;
 
-	if (status == HTTP_SERVER_TRANSACTION_ABORTED) {
-		k_mutex_lock(&linkr_debugger_ota_lock, K_FOREVER);
-		if (client == linkr_debugger_ota_upload_client) {
-			linkr_debugger_ota_abort_locked();
-		}
-		if (client == linkr_debugger_ota_failed_client) {
-			linkr_debugger_ota_failed_client = NULL;
-		}
-		k_mutex_unlock(&linkr_debugger_ota_lock);
-		return 0;
-	}
-	if (status == HTTP_SERVER_TRANSACTION_COMPLETE) {
+	if (status == HTTP_SERVER_TRANSACTION_ABORTED || status == HTTP_SERVER_TRANSACTION_COMPLETE) {
 		k_mutex_lock(&linkr_debugger_ota_lock, K_FOREVER);
 		if (client == linkr_debugger_ota_upload_client) {
 			linkr_debugger_ota_abort_locked();
@@ -922,41 +934,28 @@ static int linkr_debugger_ota_handle_upload(struct http_client_ctx *client,
 	if (request_ctx->headers != NULL) {
 		ret = linkr_debugger_ota_begin_locked(request_ctx);
 		if (ret < 0) {
-			if (linkr_debugger_ota.state != LINKR_DEBUGGER_OTA_STATE_FAILED) {
-				k_mutex_unlock(&linkr_debugger_ota_lock);
-				linkr_debugger_ota_error(response_ctx, json_buf, json_buf_len,
-						       HTTP_409_CONFLICT, "ota", "upload_in_progress",
-						       "another OTA operation is already active");
-				return 0;
-			}
+			upload_errno = ret;
 			linkr_debugger_ota_failed_client = client;
-			if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
-				linkr_debugger_ota_upload_error(response_ctx, json_buf, json_buf_len);
-			}
-			k_mutex_unlock(&linkr_debugger_ota_lock);
-			return 0;
+		} else {
+			linkr_debugger_ota_failed_client = NULL;
+			linkr_debugger_ota_upload_client = client;
 		}
-		linkr_debugger_ota_failed_client = NULL;
-		linkr_debugger_ota_upload_client = client;
-	} else if (linkr_debugger_ota.state == LINKR_DEBUGGER_OTA_STATE_FAILED &&
-		   client == linkr_debugger_ota_failed_client) {
+	}
+	if (client == linkr_debugger_ota_failed_client) {
 		if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
 			linkr_debugger_ota_upload_error(response_ctx, json_buf, json_buf_len);
 		}
 		k_mutex_unlock(&linkr_debugger_ota_lock);
 		return 0;
-	} else if (linkr_debugger_ota.state != LINKR_DEBUGGER_OTA_STATE_UPLOADING) {
-		linkr_debugger_ota_set_failed_locked(-EPROTO, "upload_not_started");
+	}
+	if (linkr_debugger_ota.state != LINKR_DEBUGGER_OTA_STATE_UPLOADING ||
+	    client != linkr_debugger_ota_upload_client) {
 		k_mutex_unlock(&linkr_debugger_ota_lock);
-		linkr_debugger_ota_error(response_ctx, json_buf, json_buf_len,
-				       HTTP_400_BAD_REQUEST, "ota", "upload_not_started",
-				       "OTA upload metadata was not received");
-		return 0;
-	} else if (client != linkr_debugger_ota_upload_client) {
-		k_mutex_unlock(&linkr_debugger_ota_lock);
-		linkr_debugger_ota_error(response_ctx, json_buf, json_buf_len,
-				       HTTP_409_CONFLICT, "ota", "upload_in_progress",
-				       "another client owns the active OTA upload");
+		if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
+			linkr_debugger_ota_error(response_ctx, json_buf, json_buf_len,
+				HTTP_409_CONFLICT, "ota", "upload_not_started",
+				"no matching OTA upload");
+		}
 		return 0;
 	}
 
@@ -996,8 +995,12 @@ int linkr_debugger_ota_http_handle(struct http_client_ctx *client,
 				  struct http_response_ctx *response_ctx,
 				  void *user_data)
 {
-	uint8_t *json_buf = client->buffer;
-	size_t json_buf_len = sizeof(client->buffer);
+#ifdef LINKR_DEBUGGER_OTA_FULL_HOST_TEST
+	static uint8_t json_buf[LINKR_DEBUGGER_OTA_JSON_BUFSZ];
+#else
+	uint8_t *json_buf = linkr_debugger_http_response_buffer();
+#endif
+	size_t json_buf_len = LINKR_DEBUGGER_OTA_JSON_BUFSZ;
 	char *path = (char *)client->url_buffer;
 	enum linkr_debugger_ota_route route = user_data != NULL ?
 		*(const enum linkr_debugger_ota_route *)user_data :

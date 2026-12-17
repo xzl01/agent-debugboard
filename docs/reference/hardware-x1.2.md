@@ -268,7 +268,7 @@ Production does **not** use Zephyr's generic UART bridge.
 The repo-local `linkr_debugger_serial` runtime owns the physical UART, line
 coding, bounded TX queue, completion events, and the shared 4096-byte RX ring.
 It fans RX independently to the J4 CDC ACM interface, four WebSocket sinks, and
-two raw-TCP sinks; raw TCP listens on `0.0.0.0:5555`.
+two optional raw-TCP sinks; raw TCP is disabled by default and, if enabled, listens on `0.0.0.0:5555`.
 
 - The overlay enables `&uart1` on GPIO10/11. The upstream `UART1_TX_P10`/
   `UART1_RX_P11` helpers reference an undefined
