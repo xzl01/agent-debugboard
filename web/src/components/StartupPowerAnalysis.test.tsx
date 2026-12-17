@@ -25,6 +25,21 @@ describe("StartupPowerAnalysis workspace", () => {
     vi.restoreAllMocks();
   });
 
+  it("removes a legacy password and preserves the non-secret settings", () => {
+    const key = "linkr-startup-automation-profile-v1";
+    const profile = { username: "test", command: "uptime" };
+    localStorage.setItem(key, JSON.stringify({ ...profile, password: "legacy" }));
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    act(() => root.render(<StartupPowerAnalysis outputs={x12PowerFixture().outputs} captures={[]} captureState="idle" serialRef={{ current: null }}
+      onSetPower={vi.fn(async () => {})} onReadPower={vi.fn(async () => ({ state: "on", currentUa: 0 }))} onArmCapture={vi.fn(async () => {})}
+      onStopCapture={vi.fn()} onCancelCapture={vi.fn()} taskControl={{ owner: null, acquire: () => true, release: vi.fn() }} />));
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(profile);
+    act(() => host.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    expect(host.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("");
+    act(() => root.unmount());
+  });
+
   it("only power-cycles outputs with a current descriptor and never defaults to an uninstrumented output", () => {
     const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
     const fixture = x12PowerFixture();
