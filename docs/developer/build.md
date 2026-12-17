@@ -27,7 +27,9 @@ Both builds enable LTO and local ISR tables on CPU0 to meet the image budget.
 
 CPU0 owns peripherals and validates packed Sigrok samples. CPU1 runs from 5 KiB
 of SRAM and estimates RLE length on a private 256–4096 byte snapshot in a
-5 KiB mailbox. If busy or late, CPU0 computes locally without waiting. This
+5 KiB mailbox. The worker uses minimal libc and LTO with no malloc arena.
+While the estimate is pending, CPU0 can count short runs for 2–7 channels.
+If busy or late, CPU0 computes locally without waiting. This
 fallback covers jobs, not a failure in the upstream boot handshake.
 
 On a test board follow the [HIL checklist](../testing/hil-functional-test-spec.md).

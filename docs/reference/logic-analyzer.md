@@ -398,7 +398,9 @@ GP12–GP16 without changing their compact bit order. See the
 Packed chunks are 4,096 FAST8 or 2,048 WIDE11 samples. Protocol v2
 selects the shortest valid BIT_PACK/RLE/palette representation and uses DENSE_BITS
 when cross-sample N-bit packing is strictly smaller. PERIODIC can further reduce
-exact short repeating motifs, including high-transition clocks. Existing SINGLE streaming
+exact short repeating motifs, including high-transition clocks. SHORT_RUNS packs
+short, irregular runs into one byte each for 2–7 channels, e.g. oversampled
+UART or SPI traffic. Existing SINGLE streaming
 retains its chronological bit path. This reduces five-channel incompressible
 payloads by 37.5% without changing sample indices or chunk limits; it is not an
 USB throughput measurement. See the [wire codec contract](sigrok-linkr-v2.md#data-8--n-bytes).

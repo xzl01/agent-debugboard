@@ -4,6 +4,7 @@
 import argparse
 import copy
 import errno
+import gzip
 import importlib.util
 import json
 import pathlib
@@ -359,6 +360,20 @@ class SigrokDataDecoderTests(unittest.TestCase):
             return runner.decode_sigrok_data_payload(meta, payload)
         return ws_decoder.decode_data_payload(asdict(meta), payload)
 
+    def test_short_runs(self) -> None:
+        for module in (runner, ws_decoder):
+            self.assertEqual(self.decode(module, 13, 0x7c, 9, bytes([31, 0xe0, 0x65])),
+                             bytes([31]) + bytes(8) + bytes([5]) * 4)
+            for k in range(2, 8):
+                mask = (1 << k) - 1
+                n = 256 >> k
+                self.assertEqual(self.decode(module, 4096, mask, 9, b"\xff" * (4096 // n)),
+                                 bytes([mask]) * 4096)
+            for count, mask, body in [(1, 1, b"a"), (1, 255, b"a"), (4097, 3, b"a"),
+                                      (1, 3, b""), (1, 3, b"\x04"), (2, 3, b"\x00")]:
+                with self.assertRaisesRegex(ValueError, "SHORT_RUNS"):
+                    self.decode(module, count, mask, 9, body)
+
     def test_periodic_motifs(self) -> None:
         for module in (runner, ws_decoder):
             self.assertEqual(self.decode(module, 4096, 0x7c, 8, bytes(range(32))), bytes(range(32)) * 128)
@@ -471,6 +486,44 @@ class SigrokDataDecoderTests(unittest.TestCase):
 
 
 class LogicAnalyzerHilPerfTests(unittest.TestCase):
+    def test_ncm_http_isolated_read_only_downloads(self) -> None:
+        args = runner.parse_args(["--matrix", "ncm-http", "--http-base", "http://board:8080", "--dry-run"])
+        with mock.patch.object(runner.http.client, "HTTPConnection") as connect, \
+             mock.patch.object(runner, "perform_uart_stimulus") as uart:
+            plan = runner.run(args)["plan"]["matrices"]
+            self.assertEqual([item["name"] for item in plan], ["ncm_http"])
+            connect.assert_not_called()
+            args.dry_run = False
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = "gzip"
+            body = gzip.compress(b"fixture")
+            response.read.return_value = body
+            with mock.patch.object(runner.time, "perf_counter", side_effect=[0, 0.5] * 11):
+                output = runner.run(args)
+            self.assertTrue(output["overall_pass"])
+            self.assertEqual(output["results"][0]["median_bytes_per_s"], 2 * len(body))
+            self.assertEqual(conn.close.call_count, 11)
+            connect.assert_called_with("board", 8080, timeout=args.timeout)
+            conn.request.assert_called_with("GET", "/assets/app.js", headers={"Accept-Encoding": "gzip", "Connection": "close"})
+            uart.assert_not_called()
+
+    def test_ncm_http_rejects_corrupt_or_changed_body(self) -> None:
+        args = runner.parse_args(["--matrix", "ncm-http"])
+        body = gzip.compress(b"fixture")
+        for invalid in (body[:-1], gzip.compress(b"different")):
+            with mock.patch.object(runner.http.client, "HTTPConnection") as connect:
+                conn = connect.return_value
+                response = conn.getresponse.return_value
+                response.status = 200
+                response.getheader.return_value = "gzip"
+                response.read.side_effect = [body, invalid]
+                output = runner.run(args)
+                self.assertFalse(output["overall_pass"])
+                self.assertIn("error", output["results"][0])
+                self.assertEqual(conn.close.call_count, 2)
+
     @staticmethod
     def ack_payload() -> bytes:
         return bytes([1, 0, 2, 0xE8, 0x03, 0])

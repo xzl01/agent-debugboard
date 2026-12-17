@@ -108,6 +108,7 @@ export const SigrokCompression = {
   PACKED_PALETTE2: 6,
   DENSE_BITS: 7,
   PERIODIC: 8,
+  SHORT_RUNS: 9,
 } as const;
 
 export type SigrokCompression = typeof SigrokCompression[keyof typeof SigrokCompression];
@@ -120,6 +121,7 @@ export const SigrokCompressionFlag = {
   PALETTE2: 1 << 3,
   DENSE_BITS: 1 << 4,
   PERIODIC: 1 << 5,
+  SHORT_RUNS: 1 << 6,
 } as const;
 
 export interface SigrokHeader {
@@ -504,6 +506,24 @@ function decodeSigrokDataSamples(meta: SigrokDataMeta, packed: Uint8Array): Uint
     }
     case SigrokCompression.PACKED_PALETTE2:
       return decodePackedPalette2Samples(packed, meta.sampleCount, meta.channelMask);
+    case SigrokCompression.SHORT_RUNS: {
+      const width = countChannelBits(meta.channelMask);
+      if ((meta.channelMask & ~0x07ff) !== 0 || width < 2 || width > 7 ||
+          !meta.sampleCount || meta.sampleCount > 4096 || packed.length > meta.sampleCount) {
+        throw new Error("SHORT_RUNS invalid DATA metadata");
+      }
+      const decoded = new Uint8Array(meta.sampleCount);
+      const mask = (1 << width) - 1;
+      let offset = 0;
+      for (const record of packed) {
+        const end = offset + (record >>> width) + 1;
+        if (end > decoded.length) throw new Error("SHORT_RUNS overflow");
+        decoded.fill(record & mask, offset, end);
+        offset = end;
+      }
+      if (offset !== decoded.length) throw new Error("SHORT_RUNS truncated DATA");
+      return decoded;
+    }
     case SigrokCompression.PERIODIC: {
       if (meta.channelMask === 0 || (meta.channelMask & ~0x07ff) !== 0) {
         throw new Error("PERIODIC DATA frame has invalid channel mask");

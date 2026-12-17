@@ -113,9 +113,10 @@ The Web UI always sends `pre_samples=0`.
 | 3 | PALETTE2 | Supports two-value palettes with one LSB-first selector bit per sample |
 | 4 | DENSE_BITS | Supports chronological N-bit packing across sample boundaries, codec 7 |
 | 5 | PERIODIC | Supports exact repetition of a packed motif, codec 8 |
+| 6 | SHORT_RUNS | Supports single-byte runs for 2–7 selected channels, codec 9 |
 
 These are compression capability flags, not a bitmap indexed by codec ID.
-The current FAST8 and WIDE11 compression masks are 63 and 59 respectively. Update receivers before streaming from this firmware; CAPS advertises support but CONFIG does not negotiate individual codecs.
+The current FAST8 and WIDE11 compression masks are 127 and 123 respectively. Update receivers before streaming from this firmware; CAPS advertises support but CONFIG does not negotiate individual codecs.
 
 ### CONFIG_REQ (12 bytes)
 
@@ -245,6 +246,7 @@ Sample indices wrap modulo 24 bits; wrap is not a terminal condition.
 | 6 | PACKED_PALETTE2 | Two packed sample values plus one selector bit per sample |
 | 7 | DENSE_BITS | Exactly popcount(channel_mask) bits per chronological sample, LSB-first |
 | 8 | PERIODIC | Repeat a packed sample sequence up to sample_count |
+| 9 | SHORT_RUNS | One packed value and a biased run length per byte |
 
 **Sample Formats**:
 
@@ -332,6 +334,22 @@ by their first eight bytes and verifies at most two candidates against the
 entire chunk. Only an exact match strictly shorter than the best existing body
 wins. A missed period costs bandwidth, never samples. A 4096-sample repeating
 five-channel 31..0 counter has a 32-byte body (49-byte frame).
+
+**SHORT_RUNS (compression=9)**:
+
+Let k = popcount(channel_mask). For 2–7 selected channels, each byte stores
+the compact sample in the low k bits and the repeat count minus one in the
+remaining high bits. Expand each byte independently in chronological order:
+`value = byte & ((1 << k) - 1)`, `length = (byte >> k) + 1`. Longer runs split
+at `256 >> k` samples. Reject other widths, masks outside 0x07ff, counts outside
+1–4096 and any expansion not exactly equal to sample_count. With mask 0x7c,
+`1f e0 65` expands to one 31, eight zeros and four fives. No state carries over.
+
+The encoder considers blocks of at least 128 samples with repeated neighbors
+in the first 16 samples, and only uses this format when it strictly reduces
+the winning body size. Counting stops at the incumbent length. In AMP mode
+CPU0 can count while CPU1 estimates standard RLE; a count capped at the dense
+length cannot win. No new frame buffers are required.
 
 The packed encoder compares valid BIT_PACK, sample-value RLE, two-value palette
 and DENSE_BITS candidates before modifying its input. RLE is a candidate only
