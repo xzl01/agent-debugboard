@@ -144,8 +144,7 @@ download_file() {
 
   if command -v curl >/dev/null 2>&1; then
     if [ -n "$dl_token" ]; then
-      curl -fsSL \
-        -H "Authorization: Bearer $dl_token" \
+      printf 'Authorization: Bearer %s\n' "$dl_token" | curl -fsSL -H @- \
         -H "Accept: $dl_accept" \
         "$dl_url" -o "$dl_output"
     else
@@ -156,10 +155,8 @@ download_file() {
 
   if command -v wget >/dev/null 2>&1; then
     if [ -n "$dl_token" ]; then
-      wget -q \
-        --header="Authorization: Bearer $dl_token" \
-        --header="Accept: $dl_accept" \
-        -O "$dl_output" "$dl_url"
+      echo "curl is required for authenticated downloads" >&2
+      return 1
     else
       wget -q -O "$dl_output" "$dl_url"
     fi
@@ -238,7 +235,7 @@ if can_build_from_source && [ "$VERSION_EXPLICIT" -eq 0 ]; then
   echo "Building skill-local Rust radxa-linkr-debuggerctl at $binary_path"
   (
     cd "$repo_root"
-    cargo build --release --manifest-path cmd-ng/Cargo.toml
+    cargo build --locked --release --manifest-path cmd-ng/Cargo.toml
     cp "$repo_root/cmd-ng/target/release/radxa-linkr-debuggerctl" "$binary_path"
   )
   chmod 755 "$binary_path"
@@ -275,7 +272,7 @@ download_release_asset() {
 
 echo "Downloading $asset"
 download_release_asset "$asset" "$tmpdir/$asset" || {
-  echo "download failed. For private repositories, set GH_TOKEN or run gh auth login." >&2
+  echo "download failed for $asset ($VERSION). Check platform availability, network and repository access." >&2
   exit 1
 }
 download_release_asset "SHA256SUMS.txt" "$tmpdir/SHA256SUMS.txt" || {

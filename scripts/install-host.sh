@@ -77,6 +77,17 @@ if [ -z "$PREFIX" ]; then
   esac
 fi
 
+# The prefix is embedded in JSON, launchd XML and a quoted desktop Exec field.
+# Accept spaces and Unicode but refuse characters that need extra escaping.
+case "$PREFIX" in
+  *[[:cntrl:]]*|*'"'*|*\\*|*'&'*|*'<'*|*'>'*|*'%'*|*'$'*|*'`'*)
+    echo "unsupported special character in installation prefix" >&2
+    exit 2
+    ;;
+  /*) ;;
+  *) echo "installation prefix must be an absolute path" >&2; exit 2 ;;
+esac
+
 bin_dir="$PREFIX/bin"
 web_dir="$PREFIX/share/radxa-linkr-debugger/web"
 mcp_info="$PREFIX/mcp-endpoint.json"
@@ -209,7 +220,7 @@ EOF
 Type=Application
 Name=Radxa Linkr Debugger
 Comment=Run the Web, Serial Broker and MCP host with tray status
-Exec=$bin_dir/radxa-linkr-debuggerctl -d
+Exec="$bin_dir/radxa-linkr-debuggerctl" -d
 Terminal=false
 X-GNOME-Autostart-enabled=true
 EOF
@@ -226,7 +237,10 @@ if [ "$START_NOW" -eq 1 ]; then
 fi
 
 echo "Installed Radxa Linkr desktop stack to $PREFIX"
-echo "Web console: http://127.0.0.1:8787/"
+if [ "$START_NOW" -eq 0 ]; then
+  echo "Not started. Run: \"$bin_dir/radxa-linkr-debuggerctl\" -d"
+fi
+echo "Web console (when running): http://127.0.0.1:8787/"
 echo "MCP endpoint: http://127.0.0.1:8787/mcp"
 echo "UART archive: enabled by resident Host; manage it from the Web serial console"
 echo "CLI: $bin_dir/radxa-linkr-debuggerctl"
