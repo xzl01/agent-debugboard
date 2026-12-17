@@ -89,6 +89,8 @@ impl LinkrMcpServer {
             api_base.set_path(&path);
         }
         let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
             .build()

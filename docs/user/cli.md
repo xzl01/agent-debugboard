@@ -47,10 +47,14 @@ binary with `--headless`. When a graphical session becomes available later, the
 next CLI/TUI or `-d` launch gracefully replaces that headless daemon with one
 graphical Tray daemon instead of running both. The Linux tray executable still
 requires GTK3 loader libraries even in headless mode; a minimal system without
-GTK can run `linkr-host serve --board-url http://<board-ip>` directly. Standalone
-Host does not inherit CLI discovery: only the resolved URL crosses the process
-boundary, not the discovered CLI connection's local source-address binding,
-no-proxy, or no-redirect policy.
+GTK can run `linkr-host serve --board-url http://<board-ip>` directly. Host HTTP requests bypass proxies and do
+not follow redirects. The CLI's local source-address binding is not inherited.
+
+Exception for desktop startup: with no board, `-d` starts the daemon anyway.
+An unconfigured Host uses the CLI installed beside it to repeat discovery
+until exactly one board is verified. Until then, `board_url` is null and board
+API calls return 503. Once selected, the target stays fixed until restart.
+Without the sibling CLI, pass `--board-url` to Host explicitly.
 
 On desktop startup failure, the CLI writes daemon and Host startup output to
 `$XDG_DATA_HOME/radxa-linkr-debugger/host.log` and names that path in the error;
@@ -65,7 +69,7 @@ providing GTK3 and `libayatana-appindicator3`; alternatively set
 The daemon still contains the legacy CH347 `uart0`/`uart1` Serial Broker and MCP
 serial client. Those commands are non-J4 compatibility/test-fixture paths
 pending separate removal. They are not the production target terminal. Use the
-board-hosted xterm.js terminal, MCU `serial.j4`, J4 CDC ACM, or raw TCP 5555 for
+board-hosted xterm.js terminal, MCU `serial.j4`, J4 CDC ACM, or optional raw TCP 5555 for
 J4.
 
 `discover` lists USB-NCM candidates and supports `--json` and `--timeout`.

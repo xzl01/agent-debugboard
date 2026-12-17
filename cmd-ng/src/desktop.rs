@@ -17,7 +17,7 @@ const TRAY_TOOL_NAME: &str = "linkr-tray.exe";
 #[cfg(not(windows))]
 const TRAY_TOOL_NAME: &str = "linkr-tray";
 
-pub fn ensure_desktop(board_url: &str) -> Result<()> {
+pub fn ensure_desktop(board_url: Option<&str>) -> Result<()> {
     if env::var_os("LINKR_SKIP_DESKTOP").is_some() {
         return Ok(());
     }
@@ -27,7 +27,7 @@ pub fn ensure_desktop(board_url: &str) -> Result<()> {
     let previous_host = host_status(port);
     let previous_host_pid = previous_host.as_ref().map(|status| status.pid);
     if let Some(status) = previous_host {
-        ensure_host_board_url(port, &status.board_url, board_url)?;
+        ensure_host_board_url(port, status.board_url.as_deref(), board_url)?;
     }
     let replacing_headless = tray_lock
         .as_deref()
@@ -104,7 +104,7 @@ fn graphical_session_available() -> bool {
 
 fn ensure_tray_daemon(
     port: u16,
-    board_url: &str,
+    board_url: Option<&str>,
     headless: bool,
     log_path: Option<&Path>,
 ) -> Result<()> {
@@ -131,11 +131,11 @@ fn ensure_tray_daemon(
 // never fall through to PATH/installed binaries or process creation in tests.
 fn ensure_tray_daemon_with_launcher(
     port: u16,
-    board_url: &str,
+    board_url: Option<&str>,
     launch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if let Some(status) = host_status(port) {
-        ensure_host_board_url(port, &status.board_url, board_url)?;
+        ensure_host_board_url(port, status.board_url.as_deref(), board_url)?;
         return Ok(());
     }
     launch()
@@ -273,7 +273,7 @@ fn configure_desktop_output(command: &mut Command, log_path: Option<&Path>) -> R
     Ok(())
 }
 
-fn tray_command(path: &Path, port: u16, board_url: &str, headless: bool) -> Command {
+fn tray_command(path: &Path, port: u16, board_url: Option<&str>, headless: bool) -> Command {
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut command = Command::new("setsid");
@@ -285,9 +285,10 @@ fn tray_command(path: &Path, port: u16, board_url: &str, headless: bool) -> Comm
     command
         .arg("--no-open-when-running")
         .arg("--port")
-        .arg(port.to_string())
-        .arg("--board-url")
-        .arg(board_url);
+        .arg(port.to_string());
+    if let Some(url) = board_url {
+        command.arg("--board-url").arg(url);
+    }
     if headless {
         command.arg("--headless");
     }

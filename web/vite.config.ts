@@ -3,13 +3,12 @@ import react from "@vitejs/plugin-react";
 import http from "node:http";
 import path from "path";
 
-// The Radxa Linkr Debugger firmware serves its HTTP/WebSocket control API on the
-// USB-NCM-local port 80 service at http://172.29.203.1.
+// Default to the local Host, which discovers the USB-NCM address.
 // WebSocket upgrades stay same-origin in the browser to avoid CORS/PNA issues.
 export default defineConfig(({ mode }) => {
   const isFirmwareBuild = mode === "firmware" || Boolean(process.env.VITE_OUT_DIR);
   const debuggerTarget =
-    process.env.VITE_DEBUGGER_TARGET || process.env.LINKR_BOARD_URL || "http://172.29.203.1";
+    process.env.VITE_DEBUGGER_TARGET || process.env.LINKR_BOARD_URL || "http://127.0.0.1:8787";
 
   return {
     base: process.env.VITE_BASE_PATH || "/",
@@ -41,12 +40,24 @@ export default defineConfig(({ mode }) => {
       alias: { "@": path.resolve(__dirname, "src") },
     },
     server: {
-      host: true,
+      host: "127.0.0.1",
       port: 5173,
       proxy: {
         "/api": {
           target: debuggerTarget,
-          changeOrigin: true,
+          changeOrigin: false,
+          configure(proxy) {
+            const forward = (outgoing: http.ClientRequest, incoming: http.IncomingMessage) => {
+              const host = process.env.LINKR_UPSTREAM_HOST || new URL(debuggerTarget).host;
+              outgoing.setHeader("Host", host);
+              // Rewrite only a same-origin dev request, never a foreign Origin.
+              if (incoming.headers.origin === `http://${incoming.headers.host}`) {
+                outgoing.setHeader("Origin", `http://${host}`);
+              }
+            };
+            proxy.on("proxyReq", forward);
+            proxy.on("proxyReqWs", forward);
+          },
           ws: true,
           // WebSocket upgrades keep an upstream socket occupied for their
           // entire lifetime. Allow all four firmware live sessions while

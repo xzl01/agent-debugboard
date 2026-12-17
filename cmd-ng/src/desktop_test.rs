@@ -127,7 +127,7 @@ fn tray_readiness_requires_the_matching_graphical_lock_owner() {
 
     let replacing_headless = super::HostLaunch {
         port: 0,
-        board_url: "http://192.0.2.1",
+        board_url: Some("http://192.0.2.1"),
         previous_host_pid: Some(7),
         launcher_name: "linkr-tray",
         log_path: None,
@@ -148,7 +148,7 @@ fn headless_launch_uses_the_tray_as_the_single_daemon() {
     let command = super::tray_command(
         Path::new("/tmp/linkr-tray"),
         18_787,
-        "http://10.123.5.149",
+        Some("http://10.123.5.149"),
         true,
     );
 
@@ -189,7 +189,7 @@ fn detached_launcher_passes_the_resolved_board_url_to_a_fake_tray() {
     permissions.set_mode(0o700);
     fs::set_permissions(&tray, permissions).unwrap();
 
-    let mut command = super::tray_command(&tray, 18_787, "http://10.123.5.149", true);
+    let mut command = super::tray_command(&tray, 18_787, Some("http://10.123.5.149"), true);
     command.env("LINKR_TEST_TRAY_ARGS", &captured);
     let mut child = super::spawn_detached(command, None).unwrap();
     assert!(child.wait().unwrap().success());
@@ -255,7 +255,7 @@ fn one_shot_host_response(body: String) -> (u16, std::thread::JoinHandle<()>) {
 fn running_host_with_the_same_board_url_is_reused_without_launching_a_tray() {
     let (port, server) = one_shot_host_status("http://10.123.5.149/");
 
-    super::ensure_tray_daemon_with_launcher(port, "http://10.123.5.149", || {
+    super::ensure_tray_daemon_with_launcher(port, Some("http://10.123.5.149"), || {
         panic!("matching Host must not resolve or launch Tray")
     })
     .unwrap();
@@ -267,7 +267,7 @@ fn running_host_with_the_same_board_url_is_reused_without_launching_a_tray() {
 fn running_host_with_a_different_board_url_gets_a_restart_diagnostic() {
     let (port, server) = one_shot_host_status("http://172.29.203.1/");
 
-    let error = super::ensure_tray_daemon_with_launcher(port, "http://10.123.5.149", || {
+    let error = super::ensure_tray_daemon_with_launcher(port, Some("http://10.123.5.149"), || {
         panic!("mismatching Host must not resolve or launch Tray")
     })
     .unwrap_err();
@@ -296,7 +296,7 @@ fn failed_host_status_fixture_only_calls_the_injected_fake_launcher() {
     ] {
         let (port, server) = one_shot_host_response(response);
         let launches = std::cell::Cell::new(0);
-        let error = super::ensure_tray_daemon_with_launcher(port, "http://192.0.2.1", || {
+        let error = super::ensure_tray_daemon_with_launcher(port, Some("http://192.0.2.1"), || {
             launches.set(launches.get() + 1);
             anyhow::bail!("fake resolver/launcher refused startup")
         }).unwrap_err();
@@ -325,7 +325,7 @@ fn desktop_launcher_failure_is_logged_and_reported() {
     let error = super::wait_for_host_ready(
         super::HostLaunch {
             port: 0,
-            board_url: "http://192.0.2.1",
+            board_url: Some("http://192.0.2.1"),
             previous_host_pid: None,
             launcher_name: "linkr-tray",
             log_path: Some(&log_path),

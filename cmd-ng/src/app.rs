@@ -72,14 +72,14 @@ impl TuiRunner for DefaultTuiRunner {
 }
 
 trait DesktopLauncher {
-    fn ensure(&self, target: &BoardTarget) -> Result<()>;
+    fn ensure(&self, target: Option<&BoardTarget>) -> Result<()>;
 }
 
 struct SystemDesktopLauncher;
 
 impl DesktopLauncher for SystemDesktopLauncher {
-    fn ensure(&self, target: &BoardTarget) -> Result<()> {
-        crate::desktop::ensure_desktop(&target.base_url)
+    fn ensure(&self, target: Option<&BoardTarget>) -> Result<()> {
+        crate::desktop::ensure_desktop(target.map(|target| target.base_url.as_str()))
     }
 }
 
@@ -106,7 +106,7 @@ impl<'a> DesktopSession<'a> {
         }
         *self.warning.borrow_mut() = self
             .launcher
-            .ensure(self.target)
+            .ensure(Some(self.target))
             .err()
             .map(|error| format!("{error:#}"));
     }
@@ -267,6 +267,10 @@ fn run_cli_with_io<TClient: BoardTransport>(
     }
     let target = match discovery::resolve_target(&cli, env_url, backend) {
         Ok(target) => target,
+        Err(failure) if cli.desktop && failure.error.code == "device_not_found" => {
+            desktop_launcher.ensure(None)?;
+            return Ok(0);
+        }
         Err(failure) => {
             return crate::discovery_command::write_resolution_error(
                 &failure,
@@ -278,7 +282,7 @@ fn run_cli_with_io<TClient: BoardTransport>(
         }
     };
     if cli.desktop {
-        desktop_launcher.ensure(&target)?;
+        desktop_launcher.ensure(Some(&target))?;
         return Ok(0);
     }
 

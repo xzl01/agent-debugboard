@@ -4,9 +4,9 @@ import { startNcmLoopback } from "./ncm-loopback.mjs";
 
 const webRoot = fileURLToPath(new URL("../", import.meta.url));
 const viteBin = fileURLToPath(new URL("../node_modules/vite/bin/vite.js", import.meta.url));
-// Use the firmware's USB-NCM-local port 80 control service.
+// Use the local Host unless an explicit board is configured.
 const configuredTarget =
-  process.env.VITE_DEBUGGER_TARGET || process.env.LINKR_BOARD_URL || "http://172.29.203.1";
+  process.env.VITE_DEBUGGER_TARGET || process.env.LINKR_BOARD_URL || "http://127.0.0.1:8787";
 
 let forwarder;
 try {
@@ -29,6 +29,7 @@ const vite = spawn(
     env: {
       ...process.env,
       VITE_DEBUGGER_TARGET: forwarder.target,
+      LINKR_UPSTREAM_HOST: new URL(configuredTarget).host,
     },
   }
 );

@@ -233,6 +233,8 @@ async fn host_is_healthy(host: std::net::IpAddr, port: u16) -> bool {
 
 async fn fetch_health_json(url: &str) -> Result<(StatusCode, Value)> {
     let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(250))
         .timeout(Duration::from_millis(750))
         .build()?
@@ -268,6 +270,8 @@ fn open_browser(url: &str) -> Result<()> {
 
 async fn fetch_json(url: &str) -> Result<(StatusCode, Value)> {
     let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(8))
         .build()?
@@ -288,6 +292,9 @@ async fn show_status(port: u16, json_output: bool) -> Result<()> {
     let (status, value) = fetch_json(&url).await?;
     if !status.is_success() {
         bail!("Linkr Host returned HTTP {status}: {value}");
+    }
+    if value["schema"] != "radxa-linkr-host.v1" || value["ok"] != true {
+        bail!("Unexpected service on port {port}: not Linkr Host");
     }
     if json_output {
         println!("{}", serde_json::to_string_pretty(&value)?);

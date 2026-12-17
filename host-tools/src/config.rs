@@ -13,7 +13,6 @@ use crate::serial_log::{default_log_root, SerialLogConfig};
 
 pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub const DEFAULT_PORT: u16 = 8787;
-pub const DEFAULT_BOARD_URL: &str = "http://172.29.203.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SerialLogMode {
@@ -32,8 +31,8 @@ pub struct ServeOptions {
     pub port: u16,
 
     /// Debugger firmware HTTP endpoint on USB-NCM.
-    #[arg(long, env = "LINKR_BOARD_URL", default_value = DEFAULT_BOARD_URL)]
-    pub board_url: Url,
+    #[arg(long, env = "LINKR_BOARD_URL")]
+    pub board_url: Option<Url>,
 
     /// Built Web UI directory. Defaults to LINKR_WEB_ROOT or a nearby web/dist.
     #[arg(long, env = "LINKR_WEB_ROOT")]
@@ -82,8 +81,7 @@ impl Default for ServeOptions {
         Self {
             host: DEFAULT_HOST,
             port: DEFAULT_PORT,
-            // SAFE-EXPECT: DEFAULT_BOARD_URL is a compile-time HTTP URL.
-            board_url: Url::parse(DEFAULT_BOARD_URL).expect("default board URL is valid"),
+            board_url: None,
             web_root: None,
             trusted_origins: vec!["https://xzl01.github.io".to_owned()],
             serial_idle_ms: 30_000,
@@ -100,7 +98,7 @@ impl Default for ServeOptions {
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub bind: SocketAddr,
-    pub board_url: Url,
+    pub board_url: Option<Url>,
     pub web_root: PathBuf,
     pub trusted_origins: HashSet<String>,
     pub serial_idle_timeout: Duration,
@@ -116,7 +114,11 @@ impl HostConfig {
                 options.host
             );
         }
-        if options.board_url.scheme() != "http" && options.board_url.scheme() != "https" {
+        if options
+            .board_url
+            .as_ref()
+            .is_some_and(|url| !matches!(url.scheme(), "http" | "https"))
+        {
             bail!("board URL must use http or https");
         }
         if options.serial_log_segment_mib == 0
@@ -161,7 +163,7 @@ impl HostConfig {
     }
 
     pub fn public_url(&self) -> String {
-        format!("http://{}:{}/", self.bind.ip(), self.bind.port())
+        format!("http://{}/", self.bind)
     }
 }
 
@@ -216,9 +218,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_board_url_uses_the_firmware_http_service() {
+    fn default_board_waits_for_discovery() {
         let options = ServeOptions::default();
-        assert_eq!(options.board_url.as_str(), "http://172.29.203.1/");
+        assert!(options.board_url.is_none());
     }
 
     #[test]
