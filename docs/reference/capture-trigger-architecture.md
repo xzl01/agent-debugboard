@@ -309,7 +309,7 @@ Continuous captures with post=0:
 | Trigger SM | Hardware | No CPU edge polling |
 | DMA transfer | Hardware | ENDLESS write ring with address polling |
 | Ring observation | Rate-dependent | Priority-1 poller, bounded 1 to 4 ms interval |
-| Decode/compression | Data-dependent | Exact FAST8/WIDE11 paths plus shortest valid RLE, PACKED_PALETTE2, DENSE_BITS, PERIODIC or byte-aligned fallback |
+| Decode/compression | Data-dependent | Exact FAST8/WIDE11 paths plus shortest valid RLE, PACKED_PALETTE2, DENSE_BITS, PERIODIC, SHORT_RUNS or byte-aligned fallback |
 | Network send | Transport-dependent | WS fixed pool or TCP dynamic queue capped at 10 frames |
 | Total | Measured by HIL | Use the dated static and activity-qualified operating points, not a fixed percentage |
 

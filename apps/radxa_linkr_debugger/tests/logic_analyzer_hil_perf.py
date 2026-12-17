@@ -16,16 +16,22 @@ from __future__ import annotations
 
 import argparse
 import errno
+import gzip
+import hashlib
+import http.client
 import importlib
 import json
 import os
-import threading
 import socket
+import statistics
 import struct
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -48,6 +54,7 @@ COMPRESSION_SINGLE_BITS_RLE = 5
 COMPRESSION_PACKED_PALETTE2 = 6
 COMPRESSION_DENSE_BITS = 7
 COMPRESSION_PERIODIC = 8
+COMPRESSION_SHORT_RUNS = 9
 
 FRAME_HELLO_REQ = 0x01
 FRAME_HELLO_RESP = 0x02
@@ -702,6 +709,20 @@ def decode_sigrok_data_payload(meta: SigrokDataMeta, sample_payload: bytes) -> b
         raise ValueError("DATA sample payload exceeds 4096-byte limit")
     bytes_per_sample = sigrok_bytes_per_sample(meta.channel_mask)
     expected_len = meta.sample_count * bytes_per_sample
+    if meta.compression == COMPRESSION_SHORT_RUNS:
+        width = meta.channel_mask.bit_count()
+        if not 2 <= width <= 7 or expected_len > SIGROK_MAX_SAMPLE_PAYLOAD_BYTES:
+            raise ValueError("SHORT_RUNS invalid DATA metadata")
+        mask = (1 << width) - 1
+        decoded = bytearray()
+        for record in sample_payload:
+            run = (record >> width) + 1
+            if len(decoded) + run > expected_len:
+                raise ValueError("SHORT_RUNS overflow")
+            decoded.extend(bytes([record & mask]) * run)
+        if len(decoded) != expected_len:
+            raise ValueError("SHORT_RUNS truncated DATA")
+        return bytes(decoded)
     if meta.compression == COMPRESSION_PERIODIC:
         period, remainder = divmod(len(sample_payload), bytes_per_sample)
         if (remainder or not 2 <= period <= 64 or meta.sample_count < 2 * period
@@ -3313,8 +3334,50 @@ def iter_ws_continuous_cases(args: argparse.Namespace) -> Iterable[tuple[str, in
     yield from iter_tcp_continuous_cases(args)
 
 
+NCM_ASSET = "/assets/app.js"
+NCM_REQUESTS = 11
+
+
+def ncm_http_case(args: argparse.Namespace) -> dict[str, Any]:
+    """Time the encoded body plus HTTP request/headers, excluding TCP connect."""
+    rates: list[int] = []
+    result: dict[str, Any] = {"matrix": "ncm_http", "pass": False, "bytes_per_s": rates}
+    url = urllib.parse.urlsplit(args.http_base)
+    if url.scheme != "http" or not url.hostname:
+        return {**result, "error": "expected a direct http:// board address"}
+    try:
+        for _ in range(NCM_REQUESTS):
+            conn = http.client.HTTPConnection(url.hostname, url.port, timeout=args.timeout)
+            try:
+                conn.connect()
+                start = time.perf_counter()
+                conn.request("GET", NCM_ASSET, headers={"Accept-Encoding": "gzip", "Connection": "close"})
+                response = conn.getresponse()
+                if response.status != 200 or response.getheader("Content-Encoding") != "gzip":
+                    raise ValueError(f"expected gzip asset, got HTTP {response.status}")
+                data = response.read()
+                elapsed = time.perf_counter() - start
+            finally:
+                conn.close()
+            # Check the gzip trailer and repeated body outside the timed region.
+            if not gzip.decompress(data):
+                raise ValueError("empty web asset")
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != result.setdefault("sha256", digest):
+                raise ValueError("web asset changed during benchmark")
+            result["body_bytes"] = len(data)
+            rates.append(round(len(data) / elapsed))
+    except (OSError, EOFError, ValueError, http.client.HTTPException, zlib.error) as exc:
+        result["error"] = str(exc)
+        return result
+    result.update({"pass": True, "median_bytes_per_s": statistics.median(rates)})
+    return result
+
+
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     matrices = []
+    if "ncm-http" in args.matrix:
+        matrices.append({"name": "ncm_http", "cases": [{"path": NCM_ASSET, "requests": NCM_REQUESTS}]})
     if "high-rate-packed-burst" in args.matrix:
         matrices.append({
             "name": "sigrok_high_rate_packed_burst",
@@ -3400,7 +3463,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--tcp-host", default=os.environ.get("LINKR_BOARD_HOST", "172.29.203.1"))
     parser.add_argument("--tcp-port", type=int, default=5556)
     parser.add_argument("--timeout", type=float, default=5.0, help="bounded per-operation timeout in seconds")
-    parser.add_argument("--matrix", action="append", choices=["tcp-bounded", "tcp-continuous", "ws-bounded", "ws-continuous", "wide11-mapping", "wide11-telemetry-isolation", "high-rate-packed-burst", "all"])
+    parser.add_argument("--matrix", action="append", choices=["ncm-http", "tcp-bounded", "tcp-continuous", "ws-bounded", "ws-continuous", "wide11-mapping", "wide11-telemetry-isolation", "high-rate-packed-burst", "all"])
     parser.add_argument("--modes", default="SINGLE,FAST8,WIDE11", help="comma-separated case names: SINGLE,FAST8,WIDE11; SINGLE uses protocol FAST8 mode with mask 0x0001")
     parser.add_argument("--tcp-rates-khz", default="1000,5000,25000")
     parser.add_argument("--tcp-pre-samples", default="0")
@@ -3422,6 +3485,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--telemetry-isolation-post-release-samples", type=int, default=TELEMETRY_ISOLATION_DEFAULT_POST_RELEASE_SAMPLES, help="fresh ADC telemetry records required after raw TCP deep-burst drain/release")
     args = parser.parse_args(argv)
     matrices = set(args.matrix or ["all"])
+    if "ncm-http" in matrices and (len(matrices) != 1 or args.uart_stimulus or args.wide11_map_gp10_uart_low_others):
+        parser.error("run ncm-http alone without UART stimulus")
     args.matrix = ["tcp-bounded", "tcp-continuous", "ws-bounded", "ws-continuous"] if "all" in matrices else sorted(matrices)
     args.modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
     unknown_modes = [mode for mode in args.modes if mode not in MODE_CASES]
@@ -3482,6 +3547,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     if args.dry_run:
         output["overall_pass"] = True
+        return output
+    if "ncm-http" in args.matrix:
+        result = ncm_http_case(args)
+        output["results"].append(result)
+        output["overall_pass"] = result["pass"]
         return output
     positive_trigger_bounded = any(trigger_type != TRIGGER_NONE for trigger_type in args.trigger_types) and any(matrix in args.matrix for matrix in ("tcp-bounded", "ws-bounded"))
     deferred_mapping_uart = "wide11-mapping" in args.matrix and args.wide11_map_gp10_uart_low_others

@@ -15,11 +15,37 @@ static void finish_job(void)
 	amp_publish(AMP_DONE);
 }
 
+static void test_byte_estimator(void)
+{
+	uint8_t samples[4096];
+	uint32_t state = 0x2350U;
+
+	for (unsigned interval = 1U; interval <= 256U; interval *= 2U) {
+		for (size_t i = 0; i < sizeof(samples); i++) {
+			state = state * 1664525U + 1013904223U;
+			samples[i] = i == 0U || (state >> 24U) < interval ?
+				(uint8_t)(state >> 16U) : samples[i - 1U];
+		}
+		for (unsigned alias = 0U; alias < 2U; alias++) {
+			for (uint16_t n = 1U; n <= sizeof(samples); n += n < 32U ? 1U : 32U) {
+				assert(linkr_amp_byte_rle_size(samples, n, alias) ==
+					sigrok_linkr_rle_size_if_smaller(samples, n, 1U, alias));
+			}
+		}
+	}
+	memset(samples, 1, sizeof(samples));
+	assert(linkr_amp_byte_rle_size(samples, 4096, true) == 3U);
+	samples[0] = 2;
+	assert(linkr_amp_byte_rle_size(samples, 4096, true) == 0U);
+	assert(linkr_amp_byte_rle_size(samples, 4096, false) == 6U);
+}
+
 int main(void)
 {
 	uint8_t data[4096] = {0};
 	size_t result = 99;
 
+	test_byte_estimator();
 	assert(!linkr_amp_submit(data, 256, 1, false));
 	amp_publish(AMP_READY);
 	assert(!linkr_amp_submit(data, 255, 1, false));

@@ -1676,6 +1676,33 @@ static void sigrok_linkr_write_dense_bits(const uint8_t *samples, uint16_t count
 	}
 }
 
+/* One byte per run: k low sample bits, 8-k high bits for length minus one.
+ * A record always consumes at least one byte before writing one. Count first
+ * so a losing candidate or a short output buffer cannot dirty the source.
+ */
+static size_t sigrok_short_runs(const uint8_t *src, size_t len, unsigned k,
+	uint8_t *out, size_t limit)
+{
+	const size_t max_run = 256U >> k;
+	size_t pos = 0U;
+	size_t records = 0U;
+
+	while (pos < len && records < limit) {
+		uint8_t value = src[pos];
+		size_t start = pos++;
+		size_t end = start + max_run < len ? start + max_run : len;
+
+		while (pos < end && src[pos] == value) {
+			pos++;
+		}
+		if (out != NULL) {
+			out[records] = (uint8_t)(value | ((pos - start - 1U) << k));
+		}
+		records++;
+	}
+	return records;
+}
+
 static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	uint16_t sample_count,
 	uint16_t channel_mask,
@@ -1690,6 +1717,7 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	size_t expected_len = (size_t)sample_count * bytes_per_sample;
 	size_t payload_len;
 	size_t rle_len = 0U;
+	size_t short_len = 0U;
 	size_t palette_len;
 	size_t dense_len;
 	uint16_t palette0;
@@ -1729,6 +1757,13 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	palette_len = ((size_t)bytes_per_sample * 2U) + ((size_t)sample_count + 7U) / 8U;
 	dense_len = ((size_t)sample_count * channel_count + 7U) / 8U;
 #ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+	/* Do useful work while CPU1 scans. Keep the fast idle path if the
+	 * worker has already completed. Never poll in a loop or borrow its data.
+	 */
+	if (submitted && amp_state() == AMP_PENDING && channel_count >= 2U &&
+	    channel_count < 8U) {
+		short_len = sigrok_short_runs(packed, packed_len, channel_count, NULL, dense_len);
+	}
 	if (submitted && linkr_amp_collect(&rle_len)) {
 		skip_rle = true;
 	}
@@ -1787,11 +1822,32 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 			}
 		}
 	}
+	/* A record covers at most 256 >> k samples. On fallback, only
+	 * scan promising prefixes, and stop as soon as the winner is safe.
+	 */
+	if (short_len == 0U && sample_count >= 128U && channel_count >= 2U &&
+	    channel_count < 8U && ((size_t)sample_count << channel_count) <=
+	    (payload_len - 1U) * 256U) {
+		for (unsigned i = 1U; i < 16U; i++) {
+			if (packed[i] == packed[i - 1U]) {
+				short_len = sigrok_short_runs(packed, packed_len, channel_count,
+					NULL, payload_len);
+				break;
+			}
+		}
+	}
+	if (short_len > 0U && short_len < payload_len) {
+		payload_len = short_len;
+		selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_SHORT_RUNS;
+	}
 	if (payload_len > out_len) {
 		return 0U;
 	}
 
 	switch (selected) {
+	case LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_SHORT_RUNS:
+		(void)sigrok_short_runs(packed, packed_len, channel_count, out, payload_len);
+		break;
 	case LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_BIT_PACK_RLE:
 		/* A three-byte result proves the entire frame is one 8-bit run. */
 		if (rle_len == 3U) {
@@ -2127,7 +2183,8 @@ void linkr_debugger_sigrok_linkr_caps_init(struct linkr_debugger_sigrok_linkr_ca
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SINGLE_BITS |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
-		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC;
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC |
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SHORT_RUNS;
 
 	caps->modes[1].mode_id = LINKR_DEBUGGER_SIGROK_LINKR_MODE_WIDE11;
 	caps->modes[1].mode_flags = LINKR_DEBUGGER_SIGROK_LINKR_MODE_FLAG_CONTINUOUS |
@@ -2143,7 +2200,8 @@ void linkr_debugger_sigrok_linkr_caps_init(struct linkr_debugger_sigrok_linkr_ca
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_RLE |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
 		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
-		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC;
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC |
+		LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SHORT_RUNS;
 }
 
 void linkr_debugger_sigrok_linkr_session_reset(struct linkr_debugger_sigrok_linkr_session *session)

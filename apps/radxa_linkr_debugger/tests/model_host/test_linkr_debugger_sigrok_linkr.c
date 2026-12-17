@@ -2171,7 +2171,8 @@ static void test_caps_init(void)
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SINGLE_BITS |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
-		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC));
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC |
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SHORT_RUNS));
 	assert(caps.modes[1].mode_id == LINKR_DEBUGGER_SIGROK_LINKR_MODE_WIDE11);
 	assert(caps.modes[1].channel_count == 11U);
 	assert((caps.modes[1].mode_flags & LINKR_DEBUGGER_SIGROK_LINKR_MODE_FLAG_PRE_TRIGGER) != 0U);
@@ -2182,7 +2183,8 @@ static void test_caps_init(void)
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_RLE |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PALETTE2 |
 		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS |
-		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC));
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_PERIODIC |
+		 LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_SHORT_RUNS));
 	assert(LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_DENSE_BITS == 7U);
 	assert(LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_FLAG_DENSE_BITS == 0x10U);
 }
@@ -2865,6 +2867,59 @@ static void assert_encoded_body(enum linkr_debugger_la_stream_payload_format for
 	assert(memcmp(frame + TEST_DATA_PREFIX_BYTES, expected, expected_len) == 0);
 	/* Failed candidates must not have dirtied the tail beyond the winning body. */
 	assert(memcmp(frame + len, before + len, sizeof(frame) - len) == 0);
+}
+
+static void test_short_runs_exact_and_bounded(void)
+{
+	uint8_t packed[4096];
+	uint8_t expected[4096];
+	uint8_t frame[TEST_DATA_PREFIX_BYTES + sizeof(packed)];
+	uint8_t before[sizeof(frame)];
+
+	/* A 128-sample motif is too long for PERIODIC. */
+	for (size_t i = 0U; i < sizeof(packed); i++) {
+		packed[i] = (uint8_t)(31U - i / 4U % 32U);
+		expected[i / 4U] = (uint8_t)(0x60U | packed[i]);
+	}
+	for (unsigned alias = 0; alias < 2; alias++) {
+		assert_encoded_body(LINKR_DEBUGGER_LA_STREAM_PAYLOAD_PACKED_LE_BYTES,
+			0x7cU, 4096U, packed, sizeof(packed), 9U, expected, 1024U, alias);
+	}
+	memset(frame, 0xaa, sizeof(frame));
+	memcpy(frame + TEST_DATA_PREFIX_BYTES, packed, sizeof(packed));
+	memcpy(before, frame, sizeof(frame));
+	assert(linkr_debugger_sigrok_linkr_encode_packed_data_frame(0U, 4096U, 0x7cU,
+		frame + TEST_DATA_PREFIX_BYTES, sizeof(packed), true, frame,
+		TEST_DATA_PREFIX_BYTES + 1023U) == 0U);
+	assert(memcmp(before, frame, sizeof(frame)) == 0);
+
+	for (unsigned k = 2; k <= 7; k++) {
+		unsigned mask = (1U << k) - 1U;
+		size_t max_run = 256U >> k;
+		size_t n = 0U;
+		size_t count = 0U;
+
+		/* Begin with a singleton (standard RLE cannot be written in place).
+		 * Split every longer run at the largest representable count.
+		 */
+		while (count < 4095U) {
+			uint8_t value = (uint8_t)((count == 0U) ? mask : ((n / 2U) % mask));
+			size_t run = count == 0U ? 1U : max_run + 1U;
+
+			if (run > 4095U - count) {
+				run = 4095U - count;
+			}
+			memset(packed + count, value, run);
+			count += run;
+			if (run > max_run) {
+				expected[n++] = (uint8_t)((256U - (1U << k)) | value);
+				run -= max_run;
+			}
+			expected[n++] = (uint8_t)(((run - 1U) << k) | value);
+		}
+		assert_encoded_body(LINKR_DEBUGGER_LA_STREAM_PAYLOAD_PACKED_LE_BYTES,
+			mask, count, packed, count, 9U, expected, n, true);
+	}
 }
 
 static void test_periodic_exact_and_late_edge(void)
@@ -3738,6 +3793,7 @@ static void test_arbiter_sigrok_linkr_owner(void)
 
 int main(void)
 {
+	test_short_runs_exact_and_bounded();
 	test_periodic_exact_and_late_edge();
 	test_dense_bits_independent_golden_vectors();
 	test_dense_bits_widths_odd_tails_and_byte_aligned_raw();
