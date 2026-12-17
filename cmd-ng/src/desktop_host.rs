@@ -15,7 +15,7 @@ const HOST_READY_POLL: Duration = Duration::from_millis(100);
 
 pub(super) struct HostLaunch<'a> {
     pub(super) port: u16,
-    pub(super) board_url: &'a str,
+    pub(super) board_url: Option<&'a str>,
     pub(super) previous_host_pid: Option<u64>,
     pub(super) launcher_name: &'a str,
     pub(super) log_path: Option<&'a Path>,
@@ -26,7 +26,7 @@ pub(super) struct HostLaunch<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HostStatus {
     pub(super) pid: u64,
-    pub(super) board_url: String,
+    pub(super) board_url: Option<String>,
 }
 
 impl HostLaunch<'_> {
@@ -107,11 +107,24 @@ pub(super) fn host_status(port: u16) -> Option<HostStatus> {
     }
     Some(HostStatus {
         pid: status.get("pid")?.as_u64()?,
-        board_url: status.get("board_url")?.as_str()?.to_owned(),
+        board_url: match status.get("board_url")? {
+            serde_json::Value::Null => None,
+            value => Some(value.as_str()?.to_owned()),
+        },
     })
 }
 
-pub(super) fn ensure_host_board_url(port: u16, actual: &str, expected: &str) -> Result<()> {
+pub(super) fn ensure_host_board_url(
+    port: u16,
+    actual: Option<&str>,
+    expected: Option<&str>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let Some(actual) = actual else {
+        bail!("Linkr Host at 127.0.0.1:{port} is waiting for discovery; cannot verify selected board {expected}");
+    };
     let matches = match (reqwest::Url::parse(actual), reqwest::Url::parse(expected)) {
         (Ok(actual), Ok(expected)) => actual == expected,
         _ => false,
@@ -155,7 +168,7 @@ pub(super) fn wait_for_host_ready(target: HostLaunch<'_>, launcher: &mut Child) 
                     tray_lock_allows_ready(&owner, launcher.id(), launcher_running)
                 });
             if target.accepts_host(status.pid, tray_ready) {
-                ensure_host_board_url(target.port, &status.board_url, target.board_url)?;
+                ensure_host_board_url(target.port, status.board_url.as_deref(), target.board_url)?;
                 return Ok(());
             }
         }

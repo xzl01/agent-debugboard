@@ -8,7 +8,7 @@
     "test": "node scripts/run-tests.mjs",
     "build": "tsc -b && vite build --config vite.config.ts && node scripts/build-decoder-wasm.mjs",
     "build:firmware": "tsc -b && vite build --config vite.config.ts --mode firmware --base=/ && node scripts/build-decoder-wasm.mjs && node scripts/verify-firmware-build.mjs",
-    "preview": "vite preview --config vite.config.ts --host",
+    "preview": "vite preview --config vite.config.ts --host 127.0.0.1",
     "host": "cargo run --quiet --manifest-path ../host-tools/Cargo.toml -- serve --web-root dist",
     "mcp": "cargo run --quiet --manifest-path ../host-tools/Cargo.toml -- mcp --web-root dist"
   },

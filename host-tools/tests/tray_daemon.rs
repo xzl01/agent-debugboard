@@ -83,11 +83,17 @@ fn headless_daemon_is_singleton_across_launch_environments_and_hosts_in_process(
         let mut command = Command::new(binary);
         command
             .arg("--headless")
+            .arg("--data-dir")
+            .arg(data_home.join("radxa-linkr-debugger"))
+            .arg("--no-open-when-running")
             .arg("--port")
             .arg(port.to_string())
             .arg("--web-root")
             .arg(&web_root)
             .env("XDG_DATA_HOME", &data_home)
+            .env_remove("LINKR_BOARD_URL")
+            .arg("--serial-log-dir")
+            .arg(data_home.join("logs"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -99,6 +105,7 @@ fn headless_daemon_is_singleton_across_launch_environments_and_hosts_in_process(
     let mut first = ChildGuard(spawn(true));
 
     let status = wait_for_status(port, &mut first.0);
+    assert_eq!(status.get("board_url"), Some(&Value::Null));
 
     assert_eq!(
         status.get("pid").and_then(Value::as_u64),
@@ -137,6 +144,9 @@ fn headless_tray_adopts_a_compatible_standalone_host() {
             .arg("--web-root")
             .arg(&web_root)
             .env("XDG_DATA_HOME", &data_home)
+            .env_remove("LINKR_BOARD_URL")
+            .arg("--serial-log-dir")
+            .arg(data_home.join("logs"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -151,11 +161,17 @@ fn headless_tray_adopts_a_compatible_standalone_host() {
 
     let mut tray = Command::new(Path::new(env!("CARGO_BIN_EXE_linkr-tray")))
         .arg("--headless")
+        .arg("--data-dir")
+        .arg(data_home.join("radxa-linkr-debugger"))
+        .arg("--no-open-when-running")
         .arg("--port")
         .arg(port.to_string())
         .arg("--web-root")
         .arg(&web_root)
         .env("XDG_DATA_HOME", &data_home)
+        .env_remove("LINKR_BOARD_URL")
+        .arg("--serial-log-dir")
+        .arg(data_home.join("logs"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

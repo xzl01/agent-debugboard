@@ -73,6 +73,8 @@ struct HostActivityStatus {
 
 fn probe_client(timeout: Duration) -> Option<Client> {
     Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(1)
         .connect_timeout(timeout)
         .timeout(timeout)
@@ -132,13 +134,14 @@ async fn fetch_firmware(client: &Client, url: &Url) -> Option<IndicatorSnapshot>
 
 pub(super) async fn run_indicator_probes(
     proxy: EventLoopProxy<UserEvent>,
-    board_url: Url,
+    board_url: Option<Url>,
     host_address: SocketAddr,
 ) {
     let Some(client) = probe_client(HEALTH_TIMEOUT) else {
         return;
     };
-    let Ok(firmware_url) = board_url.join("api/v1/status") else {
+    let base = board_url.map_or_else(|| format!("http://{host_address}/"), |url| url.to_string());
+    let Ok(firmware_url) = Url::parse(&base).and_then(|url| url.join("api/v1/status")) else {
         return;
     };
     let Ok(host_url) = Url::parse(&format!("http://{host_address}/host/api/v1/status")) else {

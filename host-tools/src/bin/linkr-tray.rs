@@ -71,6 +71,10 @@ struct Cli {
     /// Exit silently when another tray instance owns the per-user lock.
     #[arg(long)]
     no_open_when_running: bool,
+
+    /// Directory for daemon lock and tray coordination files.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +168,10 @@ async fn main() -> Result<()> {
     }
     let port = cli.host.port;
     let board_url = cli.host.board_url.clone();
-    let data_dir = app_data_dir()?;
+    let data_dir = match cli.data_dir {
+        Some(path) => path,
+        None => app_data_dir()?,
+    };
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("create tray data directory {}", data_dir.display()))?;
     let mut lock = OpenOptions::new()
