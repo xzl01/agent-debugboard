@@ -117,19 +117,19 @@ const AUTOMATION_STORAGE_KEY = "linkr-startup-automation-profile-v1";
 
 interface SavedAutomationProfile {
   username: string;
-  password: string;
   command: string;
+  remember: boolean;
 }
 
 function loadAutomationProfile(): SavedAutomationProfile {
-  const fallback = { username: "radxa", password: "radxa", command: "uname -a" };
-  if (typeof localStorage === "undefined") return fallback;
+  const fallback = { username: "radxa", command: "uname -a", remember: false };
   try {
+    if (typeof localStorage === "undefined") return fallback;
     const saved = JSON.parse(localStorage.getItem(AUTOMATION_STORAGE_KEY) ?? "null");
     if (!saved || typeof saved !== "object") return fallback;
     return {
       username: typeof saved.username === "string" ? saved.username : fallback.username,
-      password: typeof saved.password === "string" ? saved.password : fallback.password,
+      remember: true,
       command: typeof saved.command === "string" ? saved.command : fallback.command,
     };
   } catch {
@@ -364,11 +364,9 @@ export function StartupPowerAnalysis({
   const [automationEnabled, setAutomationEnabled] = useState(false);
   const [savedAutomation] = useState(loadAutomationProfile);
   const [username, setUsername] = useState(savedAutomation.username);
-  const [password, setPassword] = useState(savedAutomation.password);
+  const [password, setPassword] = useState("");
   const [command, setCommand] = useState(savedAutomation.command);
-  const [rememberCredentials, setRememberCredentials] = useState(() =>
-    typeof localStorage !== "undefined" && localStorage.getItem(AUTOMATION_STORAGE_KEY) != null
-  );
+  const [rememberCredentials, setRememberCredentials] = useState(savedAutomation.remember);
   const [showPassword, setShowPassword] = useState(false);
   const [activeRun, setActiveRun] = useState<StartupRun | null>(null);
   const [runs, setRuns] = useState<StartupRun[]>([]);
@@ -385,12 +383,17 @@ export function StartupPowerAnalysis({
   const automationPasswordRef = useRef("");
 
   useEffect(() => {
-    if (rememberCredentials) {
-      localStorage.setItem(AUTOMATION_STORAGE_KEY, JSON.stringify({ username, password, command }));
-    } else {
-      localStorage.removeItem(AUTOMATION_STORAGE_KEY);
+    try {
+      // Rewrite previously saved profiles without retaining a password.
+      if (rememberCredentials) {
+        localStorage.setItem(AUTOMATION_STORAGE_KEY, JSON.stringify({ username, command }));
+      } else {
+        localStorage.removeItem(AUTOMATION_STORAGE_KEY);
+      }
+    } catch {
+      // Browser storage may be disabled; automation remains in memory.
     }
-  }, [command, password, rememberCredentials, username]);
+  }, [command, rememberCredentials, username]);
 
   useEffect(() => {
     onSetPowerRef.current = onSetPower;
