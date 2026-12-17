@@ -76,7 +76,11 @@ configuration, queue state, and key cancellation/drop counters.
 
 ## Raw TCP transport
 
-The listener binds all local IPv4 addresses:
+Disabled by default. Set `CONFIG_LINKR_DEBUGGER_RAW_TCP=y` only on an
+isolated, trusted network: received bytes are forwarded to J4 without a
+handshake. CDC, WebSocket serial and the logic analyzer on TCP 5556 are
+independent. Check `GET /api/v1/serial/j4` → `raw_tcp.listening` for the
+runtime state. When enabled, the listener binds all local IPv4 addresses:
 
 ```text
 0.0.0.0:5555

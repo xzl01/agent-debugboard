@@ -337,6 +337,8 @@
 	};
 
 	zephyr,user {
+		sd-select-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
+		tf-wp-gpios = <&gpio0 22 GPIO_ACTIVE_HIGH>;
 		io-channels = <&adc 0>, <&adc 1>, <&adc 2>, <&adc 3>;
 	};
 

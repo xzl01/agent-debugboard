@@ -21,20 +21,7 @@ mkdir -p "${OUT}"
 
 HOST_STUB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/radxa-linkr-debugger-unit.XXXXXX")"
 trap 'rm -rf "${HOST_STUB_DIR}"' EXIT
-mkdir -p "${HOST_STUB_DIR}/zephyr/drivers"
-cat > "${HOST_STUB_DIR}/zephyr/drivers/sensor.h" <<'EOF'
-#ifndef LINKR_DEBUGGER_UNIT_SENSOR_H_
-#define LINKR_DEBUGGER_UNIT_SENSOR_H_
-
-#include <stdint.h>
-
-struct sensor_value {
-	int32_t val1;
-	int32_t val2;
-};
-
-#endif
-EOF
+mkdir -p "${HOST_STUB_DIR}/zephyr"
 cat > "${HOST_STUB_DIR}/zephyr/app_version.h" <<'EOF'
 #ifndef LINKR_DEBUGGER_UNIT_APP_VERSION_H_
 #define LINKR_DEBUGGER_UNIT_APP_VERSION_H_
