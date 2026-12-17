@@ -52,10 +52,90 @@ const MAX_PROXY_BODY: usize = 16 * 1024 * 1024;
 struct AppState {
     config: Arc<HostConfig>,
     client: Client,
+    board: tokio::sync::watch::Receiver<Option<Url>>,
     serial: SerialBroker,
     serial_log: SerialLogService,
     activity: HostActivity,
     lifecycle: Lifecycle,
+}
+
+// Keep the board unset until the installed CLI identifies exactly one
+// device. Never redirect an active desktop session to another board.
+fn discovered_board(report: &Value) -> Option<Url> {
+    if report["schema"] != "radxa-linkr-debugger.v1"
+        || report["command"] != "discover"
+        || report["ok"] != true
+    {
+        return None;
+    }
+    let [device] = report["devices"].as_array()?.as_slice() else {
+        return None;
+    };
+    if device["project"] != "radxa-linkr-debugger" {
+        return None;
+    }
+    let url = Url::parse(device["base_url"].as_str()?).ok()?;
+    (url.scheme() == "http" && matches!(url.host(), Some(url::Host::Ipv4(_)))).then_some(url)
+}
+
+async fn wait_for_board(board: tokio::sync::watch::Sender<Option<Url>>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let cli = exe.with_file_name(format!(
+        "radxa-linkr-debuggerctl{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if !cli.is_file() {
+        warn!("No sibling debugger CLI for automatic discovery; specify --board-url");
+        return;
+    }
+    loop {
+        let mut command = tokio::process::Command::new(&cli);
+        command.args(["discover", "--json"]).kill_on_drop(true);
+        if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(6), command.output()).await
+        {
+            if output.status.success() {
+                if let Some(url) = serde_json::from_slice::<Value>(&output.stdout)
+                    .ok()
+                    .as_ref()
+                    .and_then(discovered_board)
+                {
+                    info!(%url, "Selected USB-NCM board");
+                    board.send_replace(Some(url));
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn board_pending() -> Response {
+    gateway_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "board_not_selected",
+        "Waiting for one verified board; use --board-url to select explicitly",
+    )
+}
+
+fn valid_host(headers: &HeaderMap, bind: std::net::SocketAddr) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let Some(host) = values.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    host == bind.to_string()
+        || host.eq_ignore_ascii_case(&format!("localhost:{}", bind.port()))
+        || (bind.port() == 80
+            && (host.eq_ignore_ascii_case("localhost")
+                || host
+                    == match bind.ip() {
+                        std::net::IpAddr::V4(ip) => ip.to_string(),
+                        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+                    }))
 }
 
 // allow: SIZE_OK — one Axum gateway boundary owns local routes and board proxying.
@@ -88,6 +168,8 @@ async fn serve_listener(
     shutdown_signal: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(1)
         .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(5))
@@ -98,7 +180,18 @@ async fn serve_listener(
     let lifecycle = serial.lifecycle.clone();
     let _owner = CancelOnDrop(lifecycle.clone());
     let activity = HostActivity::default();
+    let (sender, board) = tokio::sync::watch::channel(config.board_url.clone());
+    if config.board_url.is_none() {
+        let cancel = lifecycle.cancel.clone();
+        lifecycle.spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = wait_for_board(sender) => {}
+            }
+        });
+    }
     let state = AppState {
+        board,
         config: Arc::new(config),
         client,
         serial,
@@ -112,12 +205,8 @@ async fn serve_listener(
         .not_found_service(ServeFile::new(index));
     let api_base = Url::parse(&format!("{}api/v1/", state.config.public_url()))
         .context("build resident MCP API URL")?;
-    let serial_url = Url::parse(&format!(
-        "ws://{}:{}/serial",
-        state.config.bind.ip(),
-        state.config.bind.port()
-    ))
-    .context("build resident MCP Serial Broker URL")?;
+    let serial_url = Url::parse(&format!("ws://{}/serial", state.config.bind))
+        .context("build resident MCP Serial Broker URL")?;
     let mcp_service = StreamableHttpService::new(
         move || {
             LinkrMcpServer::new(api_base.clone(), serial_url.clone()).map_err(std::io::Error::other)
@@ -153,7 +242,7 @@ async fn serve_listener(
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
 
-    info!(url = %state.config.public_url(), board = %state.config.board_url, web_root = %state.config.web_root.display(), "Linkr Host ready");
+    info!(url = %state.config.public_url(), board = ?state.config.board_url, web_root = %state.config.web_root.display(), "Linkr Host ready");
 
     use std::future::IntoFuture;
     let server = axum::serve(listener, app)
@@ -199,7 +288,7 @@ async fn host_status(State(state): State<AppState>) -> Json<Value> {
         "pid": std::process::id(),
         "listen": state.config.public_url(),
         "mcp_endpoint": format!("{}mcp", state.config.public_url()),
-        "board_url": state.config.board_url.as_str(),
+        "board_url": state.board.borrow().as_ref().map(Url::as_str),
         "web_root": state.config.web_root.display().to_string(),
         "serial_protocol": SERIAL_PROTOCOL,
         "serial_logging": state.serial_log.status(),
@@ -568,8 +657,11 @@ async fn proxy_websocket_request(
     if state.lifecycle.cancel.is_cancelled() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    let Some(board) = state.board.borrow().clone() else {
+        return board_pending();
+    };
     let target = match board_ws_url(
-        &state.config.board_url,
+        &board,
         uri.path_and_query()
             .map(|value| value.as_str())
             .unwrap_or(uri.path()),
@@ -605,7 +697,10 @@ async fn proxy_http_request(
 }
 
 async fn proxy_http(state: AppState, uri: axum::http::Uri, request: Request) -> Response {
-    let target = match state.config.board_url.join(
+    let Some(board) = state.board.borrow().clone() else {
+        return board_pending();
+    };
+    let target = match board.join(
         uri.path_and_query()
             .map(|value| value.as_str())
             .unwrap_or(uri.path()),
@@ -630,7 +725,15 @@ async fn proxy_http(state: AppState, uri: axum::http::Uri, request: Request) -> 
             )
         }
     };
-    let mut upstream = state.client.request(parts.method.clone(), target.clone());
+    let timeout = if uri.path() == "/api/v1/ota/upload" {
+        120
+    } else {
+        15
+    };
+    let mut upstream = state
+        .client
+        .request(parts.method.clone(), target)
+        .timeout(Duration::from_secs(timeout));
     for (name, value) in &parts.headers {
         if is_hop_by_hop(name) || *name == header::HOST || *name == header::ORIGIN {
             continue;
@@ -640,28 +743,41 @@ async fn proxy_http(state: AppState, uri: axum::http::Uri, request: Request) -> 
     if !body.is_empty() {
         upstream = upstream.body(body);
     }
-    let response = match upstream.send().await {
+    let mut response = match upstream.send().await {
         Ok(response) => response,
         Err(error) => {
             return gateway_error(
                 StatusCode::BAD_GATEWAY,
                 "board_unreachable",
-                &format!("Cannot reach {}: {error}", state.config.board_url),
+                &format!("Cannot reach {board}: {error}"),
             )
         }
     };
     let status = response.status();
     let headers = response.headers().clone();
-    let body = match response.bytes().await {
-        Ok(body) => body,
-        Err(error) => {
-            return gateway_error(
-                StatusCode::BAD_GATEWAY,
-                "board_response_failed",
-                &error.to_string(),
-            )
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_PROXY_BODY - body.len() => {
+                body.extend_from_slice(&chunk)
+            }
+            Ok(Some(_)) => {
+                return gateway_error(
+                    StatusCode::BAD_GATEWAY,
+                    "board_response_too_large",
+                    "board response exceeds 16 MiB",
+                )
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return gateway_error(
+                    StatusCode::BAD_GATEWAY,
+                    "board_response_failed",
+                    &error.to_string(),
+                )
+            }
         }
-    };
+    }
     let mut output = Response::builder().status(status);
     for (name, value) in &headers {
         if !is_hop_by_hop(name) {
@@ -795,6 +911,21 @@ async fn origin_guard(State(state): State<AppState>, request: Request, next: Nex
     if state.lifecycle.cancel.is_cancelled() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if !valid_host(request.headers(), state.config.bind) {
+        return gateway_error(
+            StatusCode::FORBIDDEN,
+            "host_not_allowed",
+            "invalid loopback Host",
+        );
+    }
+    if request.headers().get_all(header::ORIGIN).iter().count() > 1
+        || request
+            .headers()
+            .get(header::ORIGIN)
+            .is_some_and(|v| v.to_str().is_err())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let origin = request
         .headers()
         .get(header::ORIGIN)
@@ -866,10 +997,42 @@ fn gateway_error(status: StatusCode, code: &str, message: &str) -> Response {
 mod tests {
     use super::*;
 
+    #[test]
+    fn selects_only_a_single_verified_device() {
+        let device =
+            serde_json::json!({"project":"radxa-linkr-debugger","base_url":"http://10.0.0.2"});
+        let mut report = serde_json::json!({"schema":"radxa-linkr-debugger.v1", "command":"discover","ok":true,"devices":[]});
+        assert!(discovered_board(&report).is_none());
+        report["devices"] = serde_json::json!([device]);
+        assert_eq!(
+            discovered_board(&report).unwrap().as_str(),
+            "http://10.0.0.2/"
+        );
+        report["devices"] = serde_json::json!([device, device]);
+        assert!(discovered_board(&report).is_none());
+    }
+
+    #[test]
+    fn host_matches_one_listener_authority() {
+        let mut headers = HeaderMap::new();
+        let addr = "127.0.0.1:8787".parse().unwrap();
+        for (host, allowed) in [
+            ("localhost:8787", true),
+            ("127.0.0.1:8787", true),
+            ("localhost:80", false),
+            ("example.org:8787", false),
+        ] {
+            headers.insert(header::HOST, host.parse().unwrap());
+            assert_eq!(valid_host(&headers, addr), allowed);
+        }
+        headers.append(header::HOST, "localhost:8787".parse().unwrap());
+        assert!(!valid_host(&headers, addr));
+    }
+
     fn loopback_config(bind: std::net::SocketAddr, board: std::net::SocketAddr) -> HostConfig {
         HostConfig {
             bind,
-            board_url: Url::parse(&format!("http://{board}")).unwrap(),
+            board_url: Some(Url::parse(&format!("http://{board}")).unwrap()),
             web_root: "unused-test-web-root".into(),
             trusted_origins: Default::default(),
             serial_idle_timeout: Duration::from_millis(20),

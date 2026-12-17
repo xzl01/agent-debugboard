@@ -16,7 +16,7 @@ The loopback gateway and MCP endpoint are still shipped. The Serial Broker and
 `SerialBrokerClient` also still exist, but their CH347 `uart0`/`uart1` tools are
 legacy non-J4 compatibility/test paths pending separate removal. They must not
 be presented as the production J4 terminal. J4 is MCU-owned and uses the
-embedded xterm.js page, firmware `serial.j4`, CDC ACM, or raw TCP 5555.
+embedded xterm.js page, firmware `serial.j4`, CDC ACM, or optional raw TCP 5555.
 
 ## Start and configure
 
@@ -111,7 +111,7 @@ Environment overrides:
 | `LINKR_MCP_API_BASE` | `http://127.0.0.1:8787/api/v1` | Device-gateway REST base |
 | `LINKR_MCP_SERIAL_URL` | `ws://127.0.0.1:8787/serial` | Legacy non-J4 Serial Broker endpoint |
 | `LINKR_WEB_ROOT` | auto-discovered `web/dist` | Built Web UI served by an auto-started Host |
-| `LINKR_BOARD_URL` | `http://172.29.203.1` (legacy fallback) | Debugger USB-NCM HTTP/WebSocket service; set to the board `.1` address of its `/30` |
+| `LINKR_BOARD_URL` | automatic discovery | Host waits for exactly one verified board via the sibling CLI. To select explicitly, set the USB-NCM `.1` address of its `/30` |
 
 The command-line `--no-autostart` switch disables only Host process management;
 it does not make MCP initialization depend on Host readiness. Automatic startup

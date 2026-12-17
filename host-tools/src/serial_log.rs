@@ -473,6 +473,7 @@ impl SerialLogService {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn read_artifact(&self, session_id: Uuid, format: &str) -> Result<(Vec<u8>, &'static str)> {
         let Some(summary) = self.find(session_id)? else {
             bail!("serial log session not found");
@@ -999,6 +1000,7 @@ fn list_manifests(root: &Path) -> Result<Vec<SerialLogSummary>> {
     Ok(results)
 }
 
+#[cfg(test)]
 fn read_matching(directory: &Path, prefix: &str, suffix: &str) -> Result<Vec<u8>> {
     let paths = matching_paths(directory, prefix, suffix)?;
     let mut output = Vec::new();

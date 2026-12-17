@@ -23,13 +23,18 @@ impl BoardTransport for TestClient {
 
 #[derive(Default)]
 struct TestDesktop {
+    pending: std::cell::Cell<bool>,
     targets: RefCell<Vec<BoardTarget>>,
     error: Option<String>,
 }
 
 impl DesktopLauncher for TestDesktop {
-    fn ensure(&self, target: &BoardTarget) -> Result<()> {
-        self.targets.borrow_mut().push(target.clone());
+    fn ensure(&self, target: Option<&BoardTarget>) -> Result<()> {
+        if let Some(target) = target {
+            self.targets.borrow_mut().push(target.clone());
+        } else {
+            self.pending.set(true);
+        }
         if let Some(error) = &self.error {
             anyhow::bail!(error.clone());
         }
@@ -433,6 +438,7 @@ fn task_help_is_purely_local() {
 #[test]
 fn implicit_desktop_failure_warns_and_the_board_command_continues() {
     let desktop = TestDesktop {
+        pending: Default::default(),
         targets: RefCell::new(Vec::new()),
         error: Some("test desktop unavailable".into()),
     };
@@ -443,6 +449,17 @@ fn implicit_desktop_failure_warns_and_the_board_command_continues() {
     assert!(result.stdout.contains("\"command\":\"status\""));
     assert!(result.stderr.contains("test desktop unavailable"));
     assert!(result.stderr.contains("continuing with the board command"));
+}
+
+#[test]
+fn desktop_without_a_board_starts_waiting_without_a_control_client() {
+    let desktop = TestDesktop::default();
+    let result = invoke_with_desktop(&["-d"], None, &boards(0), &desktop);
+    assert_eq!(result.code, 0);
+    assert!(desktop.pending.get());
+    assert!(result.connections.is_empty());
+    assert!(result.desktop_targets.is_empty());
+    assert_eq!(invoke(&["-d"], None, &boards(2)).code, 1);
 }
 
 #[test]
@@ -472,6 +489,7 @@ fn explicit_desktop_uses_the_resolved_target_without_running_a_board_command() {
 fn explicit_desktop_failure_is_fatal_before_constructing_a_control_client() {
     let cli = Cli::parse_from(["cmd", "--desktop"]);
     let desktop = TestDesktop {
+        pending: Default::default(),
         targets: RefCell::new(Vec::new()),
         error: Some("explicit desktop failed".into()),
     };

@@ -38,9 +38,12 @@ URL 不同时，诊断会列出两个地址；CLI 不会静默切换、关闭已
 再运行 CLI/TUI 或 `-d` 会让 headless 守护优雅退出并由单个图形 Tray 守护接管，
 不会同时保留两套进程。Linux 的 `linkr-tray` 即使在 headless 模式也仍依赖
 GTK3 loader；完全未安装 GTK 的最小系统可直接运行
-`linkr-host serve --board-url http://<板卡 IP>`。standalone Host 不继承 CLI
-自动发现：跨进程只传解析后的 URL，不传自动发现 CLI 连接的本地源地址绑定、
-no-proxy 或 no-redirect 策略。
+`linkr-host serve --board-url http://<板卡 IP>`。Host 的 HTTP 请求不使用代理，也不跟随重定向；
+CLI 绑定的本地源地址不会传给 Host。
+
+仅启动桌面服务时是例外：没有板卡也可以运行 `-d`。未指定地址的 Host 会调用同目录的
+CLI 重试发现，等待唯一一块已验证板卡；等待时 `board_url` 为 null，板卡 API 返回 503。
+选定后不会自动切换设备。若没有同目录 CLI，请显式传入 `--board-url`。
 
 桌面栈启动失败时，CLI 会把守护与 Host 的启动输出写入并指向
 `$XDG_DATA_HOME/radxa-linkr-debugger/host.log`；Linux 默认路径为
@@ -53,7 +56,7 @@ AppIndicator UI。源码树开发时，CLI 按 `LINKR_TRAY_BIN`、packaged sibli
 
 该 daemon 仍包含 legacy CH347 `uart0`/`uart1` Serial Broker 与 MCP serial
 client；这些是等待单独移除的非 J4 兼容/测试夹具路径，不是生产目标终端。J4 应使用
-板载 xterm.js、MCU `serial.j4`、J4 CDC ACM 或 raw TCP 5555。
+板载 xterm.js、MCU `serial.j4`、J4 CDC ACM 或选配的 raw TCP 5555。
 
 `discover` 列出 USB-NCM 候选设备，支持 `--json` 与 `--timeout`。显式执行
 `discover` 时始终扫描本机接口，即使设置了 `--url` 或 `LINKR_BOARD_URL`。
