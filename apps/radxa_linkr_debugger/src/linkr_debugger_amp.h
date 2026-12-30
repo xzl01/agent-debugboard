@@ -11,6 +11,11 @@
 
 /* Single outstanding job. Neither core ever borrows a capture/DMA pointer. */
 enum linkr_amp_state { AMP_BOOT, AMP_READY, AMP_PENDING, AMP_DONE };
+enum linkr_amp_work {
+	LINKR_AMP_WORK_RLE = 1U << 0,
+	LINKR_AMP_WORK_SHORT = 1U << 1,
+	LINKR_AMP_WORK_PERIODIC = 1U << 2,
+};
 
 struct linkr_amp_job {
 	uint32_t state;
@@ -19,6 +24,10 @@ struct linkr_amp_job {
 	uint16_t count;
 	uint8_t width;
 	uint8_t in_place;
+	uint8_t short_k;
+	uint8_t work_flags;
+	uint32_t short_result;
+	uint32_t periodic_result;
 	uint8_t data[4096];
 };
 
@@ -44,5 +53,7 @@ static inline void amp_publish(uint32_t state)
 #endif
 }
 
-bool linkr_amp_submit(const uint8_t *data, uint16_t count, uint8_t width, bool in_place);
-bool linkr_amp_collect(size_t *result);
+bool linkr_amp_submit(const uint8_t *data, uint16_t count, uint8_t width,
+	bool in_place, uint8_t short_k, uint8_t work_flags);
+bool linkr_amp_collect(size_t *result, size_t *short_result, size_t *periodic_result);
+void linkr_amp_note_used(void);

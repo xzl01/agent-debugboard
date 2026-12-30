@@ -46,26 +46,26 @@ int main(void)
 	size_t result = 99;
 
 	test_byte_estimator();
-	assert(!linkr_amp_submit(data, 256, 1, false));
+	assert(!linkr_amp_submit(data, 256, 1, false, 2, LINKR_AMP_WORK_RLE));
 	amp_publish(AMP_READY);
-	assert(!linkr_amp_submit(data, 255, 1, false));
-	assert(!linkr_amp_submit(data, 2049, 2, false));
-	assert(linkr_amp_submit(data, 2048, 2, true));
+	assert(!linkr_amp_submit(data, 255, 1, false, 2, LINKR_AMP_WORK_RLE));
+	assert(!linkr_amp_submit(data, 2049, 2, false, 2, LINKR_AMP_WORK_RLE));
+	assert(linkr_amp_submit(data, 2048, 2, true, 2, LINKR_AMP_WORK_RLE));
 	data[1] = 1;
-	assert(!linkr_amp_collect(&result) && result == 99);
-	assert(!linkr_amp_submit(data, 2048, 2, true));
+	assert(!linkr_amp_collect(&result, NULL, NULL) && result == 99);
+	assert(!linkr_amp_submit(data, 2048, 2, true, 2, LINKR_AMP_WORK_RLE));
 	finish_job();
 	assert(test_job.result == 4); /* Late worker used the snapshot. */
-	assert(linkr_amp_submit(data, 2048, 2, true));
+	assert(linkr_amp_submit(data, 2048, 2, true, 2, LINKR_AMP_WORK_RLE));
 	finish_job();
-	assert(!linkr_amp_submit(data, 2048, 2, false)); /* Still owned. */
-	assert(linkr_amp_collect(&result) && result == 0); /* Unsafe in-place prefix. */
-	assert(linkr_amp_submit(data, 2048, 2, false));
+	assert(!linkr_amp_submit(data, 2048, 2, false, 2, LINKR_AMP_WORK_RLE)); /* Still owned. */
+	assert(linkr_amp_collect(&result, NULL, NULL) && result == 0); /* Unsafe in-place prefix. */
+	assert(linkr_amp_submit(data, 2048, 2, false, 2, LINKR_AMP_WORK_RLE));
 	finish_job();
-	assert(linkr_amp_collect(&result) && result == 8);
-	assert(linkr_amp_submit(data, 4096, 1, false));
+	assert(linkr_amp_collect(&result, NULL, NULL) && result == 8);
+	assert(linkr_amp_submit(data, 4096, 1, false, 2, LINKR_AMP_WORK_RLE));
 	finish_job();
-	assert(linkr_amp_collect(&result) && result == 9);
+	assert(linkr_amp_collect(&result, NULL, NULL) && result == 9);
 	memset(data, 0xa5, sizeof(data));
 	assert(linkr_amp_uniform_bytes(data, sizeof(data)));
 	for (uint16_t len = 256U; len < 288U; len++) {
