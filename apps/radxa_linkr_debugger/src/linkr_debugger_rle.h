@@ -60,6 +60,49 @@ static inline size_t linkr_amp_byte_rle_size(const uint8_t *data, uint16_t count
 	return bytes;
 }
 
+/* Count the compact short-run records while the worker already owns a safe
+ * snapshot. This is deliberately a size-only pass; CPU0 performs the final
+ * write after the winning codec is known. */
+static inline size_t linkr_amp_short_runs_size(const uint8_t *data, size_t len,
+	unsigned k)
+{
+	const size_t max_run = 256U >> k;
+	size_t pos = 0U;
+	size_t records = 0U;
+
+	if (data == NULL || len < 128U || k < 2U || k >= 8U) {
+		return 0U;
+	}
+	while (pos < len) {
+		uint8_t value = data[pos];
+		size_t end = pos + max_run < len ? pos + max_run : len;
+
+		pos++;
+		while (pos < end && data[pos] == value) {
+			pos++;
+		}
+		records++;
+	}
+	return records;
+}
+
+static inline size_t linkr_amp_periodic_size(const uint8_t *data, size_t len)
+{
+	if (data == NULL || len < 128U) {
+		return 0U;
+	}
+	for (size_t period = 2U; period <= 64U && period < len; period++) {
+		if (data[0] != data[period] || memcmp(data, data + period, 8U) != 0) {
+			continue;
+		}
+		/* Keep this byte-for-byte identical to the CPU0 periodic probe. */
+		if (memcmp(data, data + period, len - period) == 0) {
+			return period;
+		}
+	}
+	return 0U;
+}
+
 static inline size_t sigrok_linkr_rle_size_if_smaller(
 	const uint8_t *samples,
 	uint32_t count,

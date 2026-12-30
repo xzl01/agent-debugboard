@@ -18,12 +18,19 @@ int main(void)
 		while (amp_state() != AMP_PENDING) {
 			__asm__ volatile("wfe" ::: "memory");
 		}
-		if (job->width == 1U) {
+		if ((job->work_flags & LINKR_AMP_WORK_RLE) == 0U) {
+			job->result = 0U;
+		} else if (job->width == 1U) {
 			job->result = linkr_amp_byte_rle_size(job->data, job->count, job->in_place);
 		} else {
 			job->result = sigrok_linkr_rle_size_if_smaller(job->data, job->count,
 								      job->width, job->in_place);
 		}
+		job->short_result = (job->work_flags & LINKR_AMP_WORK_SHORT) != 0U ?
+			linkr_amp_short_runs_size(job->data, (size_t)job->count * job->width,
+				job->short_k) : 0U;
+		job->periodic_result = (job->work_flags & LINKR_AMP_WORK_PERIODIC) != 0U ?
+			linkr_amp_periodic_size(job->data, (size_t)job->count * job->width) : 0U;
 		__atomic_fetch_add(&job->completed, 1U, __ATOMIC_RELAXED);
 		amp_publish(AMP_DONE);
 	}
