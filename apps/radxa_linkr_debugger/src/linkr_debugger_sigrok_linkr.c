@@ -1724,6 +1724,7 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	uint16_t palette1 = 0U;
 	uint16_t sample_limit;
 	bool have_second = false;
+	bool amp_collected = false;
 	uint8_t selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_BIT_PACK;
 
 	if (packed == NULL || compression == NULL || out == NULL || sample_count == 0U ||
@@ -1739,14 +1740,17 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 		(sample_count < 3U || packed[0] != packed[1] || packed[1] != packed[2]);
 #ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
 	/* CPU1 can scan a private copy while CPU0 validates the original. */
-	bool submitted = !skip_rle &&
-		linkr_amp_submit(packed, sample_count, bytes_per_sample, packed == out);
+	uint8_t amp_work = channel_count == 5U ? LINKR_AMP_WORK_PERIODIC :
+		(LINKR_AMP_WORK_RLE | LINKR_AMP_WORK_SHORT);
+	bool submitted = sample_count >= 256U && channel_count >= 2U &&
+		channel_count < 8U && linkr_amp_submit(packed, sample_count, bytes_per_sample,
+			packed == out, channel_count, amp_work);
 #endif
 	sample_limit = (uint16_t)((1U << channel_count) - 1U);
 	if (!sigrok_linkr_samples_valid(packed, sample_count, bytes_per_sample, sample_limit)) {
 #ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
 		if (submitted) {
-			(void)linkr_amp_collect(&rle_len);
+			(void)linkr_amp_collect(&rle_len, NULL, NULL);
 		}
 #endif
 		return 0U;
@@ -1757,16 +1761,9 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 	palette_len = ((size_t)bytes_per_sample * 2U) + ((size_t)sample_count + 7U) / 8U;
 	dense_len = ((size_t)sample_count * channel_count + 7U) / 8U;
 #ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
-	/* Do useful work while CPU1 scans. Keep the fast idle path if the
-	 * worker has already completed. Never poll in a loop or borrow its data.
-	 */
-	if (submitted && amp_state() == AMP_PENDING && channel_count >= 2U &&
-	    channel_count < 8U) {
-		short_len = sigrok_short_runs(packed, packed_len, channel_count, NULL, dense_len);
-	}
-	if (submitted && linkr_amp_collect(&rle_len)) {
-		skip_rle = true;
-	}
+	/* Collection is deliberately deferred until after the CPU0 codec probes
+	 * below. This gives CPU1 a real overlap window instead of immediately
+	 * turning every submission into a late fallback. */
 #endif
 	if (!skip_rle) {
 		rle_len = sigrok_linkr_rle_size_if_smaller(packed, sample_count,
@@ -1801,10 +1798,24 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 		payload_len = dense_len;
 		selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_DENSE_BITS;
 	}
+	#ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+	/* For the five-channel PIO path, the worker owns the exact periodic
+	 * comparison. Collect before CPU0 repeats that O(n) scan. */
+	if (submitted && channel_count == 5U && amp_state() == AMP_DONE) {
+		size_t worker_periodic_len = 0U;
+		(void)linkr_amp_collect(&rle_len, NULL, &worker_periodic_len);
+		amp_collected = true;
+		if (worker_periodic_len > 0U && worker_periodic_len < payload_len) {
+			payload_len = worker_periodic_len;
+			selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_PERIODIC;
+			linkr_amp_note_used();
+		}
+	}
+	#endif
 	/* A complete packed motif needs no extra header. Limit speculative
 	 * scans even on nearly constant input with an isolated late edge.
 	 */
-	if (sample_count >= 128U && payload_len > bytes_per_sample + 2U) {
+	if (!amp_collected && sample_count >= 128U && payload_len > bytes_per_sample + 2U) {
 		unsigned probes = 2U;
 
 		for (size_t n = 2U * bytes_per_sample;
@@ -1822,6 +1833,31 @@ static size_t linkr_debugger_sigrok_linkr_encode_packed_payload(
 			}
 		}
 	}
+	#ifdef CONFIG_SOC_FAMILY_RPI_PICO_CPU1_ENABLE
+	if (submitted && !amp_collected) {
+		size_t worker_short_len = 0U;
+		size_t worker_periodic_len = 0U;
+		if (linkr_amp_collect(&rle_len, &worker_short_len, &worker_periodic_len)) {
+			amp_collected = true;
+			short_len = worker_short_len;
+			if (amp_work & LINKR_AMP_WORK_RLE) {
+				skip_rle = true;
+			}
+			if ((amp_work & LINKR_AMP_WORK_PERIODIC) != 0U && worker_periodic_len > 0U) {
+				/* The CPU0 probe may have found the same period first. Count the
+				 * worker result as adopted when it confirms the final winner too. */
+				if (worker_periodic_len < payload_len) {
+					payload_len = worker_periodic_len;
+					selected = LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_PERIODIC;
+				}
+				if (selected == LINKR_DEBUGGER_SIGROK_LINKR_COMPRESSION_PERIODIC &&
+				    payload_len == worker_periodic_len) {
+					linkr_amp_note_used();
+				}
+			}
+		}
+	}
+	#endif
 	/* A record covers at most 256 >> k samples. On fallback, only
 	 * scan promising prefixes, and stop as soon as the winner is safe.
 	 */
